@@ -1,0 +1,222 @@
+Design and operational reference for Gatorcast: how data flows through the
+service, how recordings are protected at rest, the data model, the background
+jobs, the security model, and how retention works. For setup and day-to-day use,
+see [Installation](Installation) and [Configuration](Configuration); for forwarding Gateway logs in, see
+[Ingestion Overview](Ingestion-Overview); for search and detection, see
+[Search and Detection](Search-and-Detection).
+
+```text
+  Twingate Gateway host (k8s pod OR SSH/VM)
+  emits gateway / gateway.audit JSON (asciicast v2 chunks + API-request audits)
+  to stdout/stderr (Gateway 2.0.0: system / session_recording / audit)
+        │  push (operator's choice of shipper)
+        │   • rsyslog omhttp  → HTTP POST /ingest
+        │   • Docker syslog driver / rsyslog omfwd → syslog TCP
+        │   • curl (testing)  → HTTP POST /ingest
+        ▼
+┌──────────────────────── Gatorcast (single FastAPI container) ────────────────────────────┐
+│  Ingest front doors (ingest/)                                                            │
+│    • POST /ingest        (NDJSON / JSON over HTTP, bearer-token auth, 200 + JSON counts) │
+│    • syslog TCP listener (octet-counted or newline framing; strips <PRI> header)         │
+│        │  raw line → normalize (syslog / Docker {"log":…} unwrap) → JSON object          │
+│        │  → classify (below) at the front door; counts kept per batch / connection       │
+│        ▼  events → in-memory asyncio.Queue → one consumer task                           │
+│  Classify & filter (pipeline/classify.py; called by the front doors, not the consumer)   │
+│    • recording logger AND asciicast!=null → recording chunk                              │
+│      (gateway.audit or session_recording; message=="session finished" → end signal)      │
+│    • audit logger, no asciicast, "API request completed"/"failed"                        │
+│      (gateway.audit or audit) → API request (allowlisted metadata; kubectl or web        │
+│      URL form per connection)                                                            │
+│    • start logger "Authenticated connection" (gateway or system) → pending connection +  │
+│        target, resource_type, and the optional gwops TLS object on WEB_APP lines         │
+│    • (close event if present) → finalize signal                                          │
+│    • envelope-format records ("type", no "logger") → same events (legacy, kept)          │
+│        ▼                                                                                 │
+│  Per-conn_id assembler (pipeline/assembler.py, file-first) + connection lifecycle        │
+│    • pending → recording on first chunk; pending → api on first audit;                   │
+│        pending → visible error after SESSION_MAX_IDLE_SECONDS with neither;              │
+│        a WEB_APP connection with neither expires hidden (empty), never an error          │
+│    • each chunk → reassemble (header once, events in seq order) →                        │
+│        write PLAINTEXT .cast to disk + scan live (durable per append)                    │
+│    • seal (sidecar + final scan, encrypt if enabled → complete): on                      │
+│        "session finished"/close (terminal) OR idle backstop (reopenable)                 │
+│    • API request → dedup by request_id → kubectl row + findings, or web row (no rules)   │
+│        ▼                                                                                 │
+│  Storage (store/)                                                                        │
+│    • SQLite (WAL) /data/gatorcast.db: sessions, findings, connections,                   │
+│        api_requests, api_findings                                                        │
+│    • Volume /data/casts: <conn_id>.cast (plaintext while recording, encrypted at         │
+│        seal) and <conn_id>.txt.enc (search sidecar, written at seal)                     │
+│  Scheduler (APScheduler): idle_finalize every 5–30 s · retention_purge every 24 h        │
+│  Startup: migrations → startup sweep → background backfill                               │
+│        ▲                                                                                 │
+│  Web UI (web/: FastAPI + Jinja2 + HTMX + Alpine, vendored asciinema player, Basic auth)  │
+│    /dashboard · /search (+ /search/export.csv) · figures link to search                  │
+│    /search: one keyset-paged timeline (store/timeline.py, web/params.py, web/kinds.py)   │
+│    /systems → /systems/{addr} → /sessions/{id} → /sessions/{id}/cast                     │
+│                              └→ /systems/{addr}/activity (kubectl, no player)            │
+│                              └→ /systems/{addr}/web (web visit, no player)               │
+│    (activity grouping computed per page view by pipeline/activity.py)                    │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Key points:**
+
+- Single FastAPI process: ingestion, assembly, storage, scheduler, and UI all in one container.
+- State: SQLite (WAL mode) for metadata; a named Docker volume for `.cast` files and their search sidecars (`.txt.enc`).
+- APScheduler drives two background jobs: the idle backstop sweep (seals data-bearing sessions reopenably; expires pending connections that delivered neither chunks nor API audits to a visible `error` session) and the retention purge, which runs every 24 hours. See [Background Jobs](Architecture#background-jobs).
+- Two wire formats are classified. The stock Gateway's log lines (`logger` field) are the supported path. Envelope-format records from the retired Gateway fork (a `type` field and no `logger`) are still mapped onto the same events for compatibility; that code is kept but not extended.
+- kubectl activity: the Gateway's API-request audits are stored as allowlisted metadata (`store/activity.py`), their URLs normalized and sanitized by `pipeline/urlnorm.py` and `pipeline/classify.py`, and grouped per user and cluster into activity sessions and commands on each page view by `pipeline/activity.py`. Nothing is cached. See the [kubectl Activity](kubectl-Activity).
+- Web apps: requests to a `WEB_APP` resource arrive as the same `API request completed` lines as kubectl requests. The assembler tells them apart by the connection's `resource_type` (joined by `conn_id`), stores them with a different, stricter-on-queries policy, and the UI shows them as a separate `web` kind with the app's configured TLS posture. See [Web-app flow](Architecture#web-app-flow).
+- Search: `/search` is one query engine over every event kind (`store/timeline.py`), not a recordings-only filter. Recordings, failed connections, kubectl commands and web connections are merged into one keyset-paged timeline. See [Unified search engine](Search-Engine).
+- Push-based: Gatorcast exposes endpoints and waits. It never reaches back into the Gateway, Docker, or Kubernetes.
+- All frontend assets (HTMX, Alpine.js, asciinema player, CSS) are vendored under `web/static/`. No CDN or external JS at runtime.
+
+## Data flow
+
+1. **Front door.** `POST /ingest` takes a bearer token. An `application/json` body is parsed as one object or an array; any other content type is split into lines on `\n` only (one trailing `\r` is dropped), so a Unicode line separator such as U+2028 inside a JSON string cannot tear a line apart. The syslog TCP listener accepts RFC 6587 octet-counted frames and newline-delimited lines, auto-detected per message. Both paths hand each raw line to `normalize`.
+2. **Normalize** (`ingest/normalize.py`). A syslog `<PRI>` header is stripped by parsing from the first `{`. A collector wrapper such as Docker's `{"log": "...", "stream": "stdout"}` is unwrapped. A line that does not reduce to a JSON object is dropped with a `normalize.drop` warning that logs the length only, and is counted as `not_json`; the rest of its batch is unaffected. This is how non-JSON lines in a batch (a Go `http: proxy error: …` message, for example) are tolerated. A length near 49152 means journald's `LineMax` split a large chunk; see the [Troubleshooting](Troubleshooting).
+3. **Classify and count** (`pipeline/classify.py`, `ingest/counts.py`). Each front door classifies every object itself, before queueing, and turns it into an event or drops it. Every non-blank input ends in exactly one outcome, and the outcome is counted: accepted (by event type) or dropped, with one reason:
+
+   | Drop reason | Meaning |
+   | --- | --- |
+   | `not_json` | The line did not reduce to a JSON object. |
+   | `noise` | Valid JSON that is not a kind of line Gatorcast keeps (service lines, SSH audit events). A non-string `logger` or `message` lands here too. Noise is also split by `logger` (`noise_by_logger`; a non-string `logger` is `missing`). |
+   | `rejected` | A recognised recording, audit or start line (the logger and message identify a kept type) that was malformed, such as a bad `conn_id` or sequence number. A likely lost recording or request. Not split by logger. |
+   | `classify_error` | `classify` raised on that line. |
+   | `normalize_error` | `normalize` (or the collector unwrap) raised on that line. |
+
+   An exception on one line is isolated to that line, so one bad line never fails a batch or a syslog connection. `/ingest` answers `200` with those counts as JSON whether or not lines were dropped, and logs the same counts as one `ingest.http` line. The handler yields to the event loop every 256 lines, so a large batch does not stall the UI, the syslog listener or the consumer. The syslog listener has no response; it logs an `ingest.syslog` line every 1000 messages or 60 seconds (whichever comes first, checked as a message arrives) and once more when the connection closes, so a long-lived shipper connection is visible. No count key or log field carries line content: an unknown `logger` value is reported as `other`.
+
+   | Input | Event |
+   | --- | --- |
+   | Recording logger (`gateway.audit` or `session_recording`) with a string `asciicast` and an integer `asciicast_sequence_num` | `RecordingChunk` (`is_final` when `message == "session finished"`; carries `request_id` on k8s exec/attach lines; on 2.0.0 SSH lines carries `ssh.channel.id`, a UUID string) |
+   | Audit logger (`gateway.audit` or `audit`), no `asciicast`, `message` of `API request completed` or `API request failed` | `ApiRequest` (allowlisted fields only; carries both the Kubernetes and the web URL form) |
+   | Start logger (`gateway` or `system`), `Authenticated connection` | `SessionStart` (user, target `resource_address`, normalized `resource_type`, and for `WEB_APP` the validated `gwops` object) |
+   | Start logger (`gateway` or `system`), `Connection closed` or `Closed connection` | `SessionEnd` (the stock Gateway logs none) |
+   | Anything else, including 2.0.0 SSH audit events and Gateway service lines | Dropped (`noise`) |
+
+   The preview names (`gateway.audit`, `gateway`) and the Gateway 2.0.0 names (`session_recording`, `audit`, `system`) are both accepted, so a fleet that mixes Gateway versions needs no configuration. A Gatorcast older than 0.6.0 knows only the preview names and drops every 2.0.0 line while still returning success; upgrade Gatorcast before the Gateway.
+
+   `conn_id` names the `.cast` file, so it must `fullmatch` `[A-Za-z0-9_.-]{1,128}`; anything else is dropped here and counted as `noise`. Lone surrogate code points in any free-text string are replaced with U+FFFD, since SQLite and the `.cast` files cannot encode them.
+4. **Queue.** Events go onto one in-memory, unbounded `asyncio.Queue`; one consumer task hands each to the assembler. An exception in the consumer is logged by type only and never stops it. Events still queued when the process dies are lost.
+5. **Assemble** (`pipeline/assembler.py`). The assembler demuxes by `conn_id` under one lock, so every state transition is serialized with chunk handling. See the lifecycle below.
+6. **Store.** Metadata goes to SQLite through `SessionRepository`, `ActivityStore` and `SearchStore`; the UI reads it back through those and the `store/timeline.py` query engine. Recording bytes go to the volume through `CastStore`. Recording content is never written to SQLite or to application logs.
+
+## Session lifecycle: provisional → complete (file-first)
+
+Gatorcast is **file-first**: as each chunk arrives it is reassembled (the header kept once, event lines concatenated in `asciicast_sequence_num` order — the Gateway repeats the header in every chunk) and the growing document is written to `<conn_id>.cast` **as plaintext on every append**. So the recording is durable on disk from the first chunk, playable while in progress, and scanned for findings live. A connection starts as a hidden **pending connection** (the Gateway's `Authenticated connection` line creates only that); its first recording chunk creates the session row, and the session is **provisional** while it is still recording. A connection that only makes API requests never becomes a session.
+
+The recording is **sealed** to **complete** in one of two ways. Sealing writes the search sidecar, runs a final detection pass over the plaintext, encrypts the `.cast` (if enabled), and marks the row `complete`:
+
+- **Terminal seal**, on the Gateway's final flush (`message == "session finished"`, emitted by the recorder's `Stop()`) or a connection-close event. This is the normal, immediate path: the final flush is appended and scanned first, then the recording is sealed the moment that line is processed. Late or redelivered chunks for a terminally sealed `conn_id` are ignored, including after a restart (see [Sealed sessions and late chunks](Architecture#sealed-sessions-and-late-chunks)).
+- **Reopenable seal**, on the idle backstop: an in-progress recording silent for `SESSION_MAX_IDLE_SECONDS` (default 3600 s) is sealed anyway, assuming the Gateway died without its final flush. If a later chunk *does* arrive for that `conn_id`, the sealed file is decrypted back to plaintext, appended to, and re-sealed — so a long interactive pause never loses or splits the recording.
+
+`IDLE_TIMEOUT_SECONDS` (default 120 s) is not a finalize trigger — it only sets the idle-sweep cadence (`max(5, min(IDLE_TIMEOUT_SECONDS, 30))` seconds) and the startup-sweep cutoff. A pending connection that delivers neither a recording chunk nor an API audit within `SESSION_MAX_IDLE_SECONDS` becomes a visible `error` session at the backstop; a genuinely-late chunk reverts it and records, and a late API audit removes the error row. `SESSION_MAX_IDLE_SECONDS` must therefore exceed the Gateway's flush interval, since a quiet-but-active session is legitimately chunkless until its first flush.
+
+On restart, Gatorcast re-adopts each provisional row from its on-disk plaintext `.cast` as an in-progress session (so continuation chunks keep appending and it seals normally) with a fresh idle clock; a provisional row with no `.cast` older than the idle timeout is an abandoned start and is swept away. A clean shutdown does not seal in-progress sessions. They stay provisional and are re-adopted the same way on the next start.
+
+**Encryption note:** because recordings are written plaintext while in progress and only encrypted at seal, an in-progress recording is plaintext at rest until it seals (see [Encryption at Rest](Encryption-at-Rest)).
+
+**One recording per SSH channel.** A Gateway 2.0.0 SSH connection can open several shell channels, and the Gateway records each one separately, with its own `asciicast_sequence_num` series. Each chunk line carries its channel id (`ssh.channel.id`, a UUID string), and Gatorcast stores every channel as its own recording, so two shell channels on one connection no longer overwrite each other.
+
+- **Recording id.** A recording is keyed by its *recording id* (the `sessions.conn_id` column, the `<recording id>.cast` file name, and the `/sessions/{id}` URL). The first channel to record on a connection, every Kubernetes recording and every pre-2.0.0 SSH recording keep the Gateway connection id as the recording id. Each later channel gets a stable recording id derived from the connection id and the channel id, so it is the same after a restart or a redelivery. Which channel owns the connection id is read back from the `sessions` row (`stream`), so it survives a restart.
+- **Connection id.** The real Gateway connection id of a derived recording is kept in `sessions.parent_conn_id`, and the channel in `sessions.stream`. The session page shows **Connection id** (always the Gateway connection id), **SSH channel** (the Gateway's channel id string, when it sent one) and **Recording id** (only when it differs from the connection id). The `connections` table, start lines and API audits always use the real connection id.
+- **Redeliveries and conflicts.** Within one recording a sequence number is stored once, and the first text wins. A repeated chunk with identical text is ignored as a redelivery, also after a restart (it is recognised by its event lines already being in the stored recording). A redelivery that arrives after the idle backstop has sealed the recording is checked against the sealed document and leaves it sealed: nothing is rewritten, so under encryption the `.cast` is never left as plaintext by a redelivery. A repeated sequence number with different text keeps the first and logs `assembler.seq_conflict` with the recording id, the sequence number and the two lengths, never content. Lines that carry no channel id (Kubernetes, pre-2.0.0) can still conflict this way. A final (`session finished`) chunk seals only the recording it was stored in or redelivered to: one dropped as a conflict seals nothing, and it never seals another channel's recording.
+- **Upgrade.** `parent_conn_id` and `stream` are added to `sessions` automatically on first start. Existing rows keep both empty.
+
+### Connection and session states
+
+Two tables track a connection. `connections.state` is the hidden lifecycle. `sessions.status` is what the UI shows.
+
+| `connections.state` | Meaning | Moves to |
+| --- | --- | --- |
+| `pending` | `Authenticated connection` seen. No session row. | `recording` on the first chunk; `api` on the first API audit; `error` when `last_seen_at` is older than `SESSION_MAX_IDLE_SECONDS` (`empty` instead, for a `WEB_APP` connection) |
+| `recording` | A chunk arrived and a `sessions` row exists. `has_api` is also set if audits arrive on the same connection. | Stays |
+| `api` | API audits only (kubectl or web). No session row, ever. Never expired. | `recording` if a chunk arrives later |
+| `error` | Expired while pending. A visible `error` session row was created. | `recording` on a late chunk (the row reverts to `provisional`); `api` on a late API audit (the phantom row is deleted) |
+| `empty` | A `WEB_APP` connection expired while pending, with no request and no chunk. Hidden: no session row is created and nothing in the UI shows it. | `api` on a late request (there is no row to delete) |
+
+| `sessions.status` | UI label | Meaning |
+| --- | --- | --- |
+| `provisional` | in progress | Chunks are arriving. The plaintext `.cast` is playable and scanned live. |
+| `complete` | complete | Sealed. The `.cast` is encrypted when encryption is enabled. |
+| `error` | error | Either a connection that never delivered a chunk or audit (backstop), or a sealed document with no valid asciicast v2 header (the raw `.cast` is kept for inspection). |
+
+A chunk that arrives before its start line creates a minimal `recording` connection, and a start line arriving later never leaves it `pending`. A request that arrives before its start line creates a minimal `api` connection with no identity and no type; see [Web-app flow](Architecture#web-app-flow) for how such requests are stored. The expiry of pending connections uses SQLite wall-clock time (`last_seen_at`), so it holds across restarts. The silence timer for in-progress recordings uses a monotonic clock in memory.
+
+### Sealed sessions and late chunks
+
+The seal mode is stored on the session row in `sessions.sealed_terminal`: `1` for a terminal seal, `0` for a reopenable (idle backstop) seal, and `NULL` for an unsealed row or one sealed before the column existed. An in-memory map of sealed `conn_id` values is only a cache. It holds at most 10,000 entries, is cleared when it overflows, and is empty after a restart.
+
+When a chunk arrives for a `conn_id` with no in-memory buffer and no cache entry, the session row decides what it may do (one primary-key lookup per session, not per chunk). A chunk never reaches the "new connection" path for a row that already exists, so it can never replace a sealed `.cast`:
+
+| Row | `.cast` on disk | Action |
+| --- | --- | --- |
+| None | None | Promote: a new connection's first chunk |
+| None | Non-empty | Ignore with a warning (`assembler.orphan_cast_skip`). An orphan file is never overwritten. |
+| `provisional` | Non-empty | Adopt the file as the baseline and keep appending (`assembler.adopt`) |
+| `provisional` | None | Promote |
+| `error`, no `cast_path` (a failed connection) | None | Promote, which recovers it through `revert_error_to_provisional` |
+| `complete`, or `error` with a `cast_path`, sealed reopenably (`0`) | Present | Reopen: decrypt, append, re-seal |
+| `complete`, or `error` with a `cast_path`, sealed terminally (`1`) or `NULL` | Present | Ignore. The file is left byte-identical. `NULL` is treated as terminal because the likely cause is a shipper redelivering its buffer, and reopening would append duplicate events. |
+| `complete`, or `error` with a `cast_path` | Missing | Ignore with a warning (`assembler.sealed_cast_missing`). Nothing is written. |
+| Any other status | Any | Ignore with a warning (`assembler.unknown_status_skip`) |
+
+A sealed `error` row that has a `.cast` (a document with no valid header) now reopens on a late chunk when it was sealed reopenably. Before this fix such a row stayed stuck.
+
+### Reassembly
+
+Each Gateway flush is self-contained: the recorder prepends the asciicast header to every flush and resets its event buffer, so a chunk is the header plus only the events since the previous flush. `reassemble_asciicast` splits every chunk into lines and classifies each by JSON shape. The first object line is the header and is kept once. Every array line is an event and is kept. Blank lines, non-JSON fragments and scalars are dropped. Raw string concatenation would repeat the header mid-stream and fuse chunk boundaries, since chunks carry no trailing newline.
+
+Chunks are held per `conn_id` in a map keyed by `asciicast_sequence_num` and reassembled in ascending order on every append, so arrival order does not matter and a redelivered `seq` overwrites itself. Two limits follow from that design:
+
+- The per-`seq` map exists only while the session is in memory. After a restart or a reopen, the prior document is held as a single baseline, and a redelivered chunk is appended after it rather than deduplicated.
+- Event offsets are absolute seconds, so concatenation preserves playback timing.
+
+After each reassembly the session row is refreshed from the document: dimensions from the header, the header `user` as `shell_user` (secondary detail, never identity), `started_at` from the header timestamp only when the row has none, `duration_seconds` as the largest event offset, `ended_at` from the latest chunk timestamp, `chunk_count` and `size_bytes`. Identity is the envelope `user.username`; the system is the start line's `resource_address`. The `request_id` of the first k8s exec/attach chunk is stored on the session and is the only link to its API audit line.
+
+## Web-app flow
+
+A web app is a `WEB_APP` resource that the Gateway proxies at Layer 7. Its connection produces an `Authenticated connection` line and then one `API request completed` line per HTTP request, on the same `conn_id`. There are no recording chunks and no bodies. The request line has no resource fields, so everything depends on the join to the start line.
+
+```text
+Authenticated connection (resource_type WEB_APP, optional gwops object)
+   │  classify: normalize resource_type; read gwops only here, only listed keys
+   ▼
+connections row: state pending, resource_type, gwops snapshot (written once)
+   │  first request                                  │  nothing within SESSION_MAX_IDLE_SECONDS
+   ▼                                                 ▼
+state api  ──►  api_requests rows, api_kind 'web'    state empty (hidden; a later request → api)
+                 (URL: unmasked path + masked query, User-Agent only,
+                  TLS modes copied from the connection, no detection rules)
+```
+
+1. **Classify.** The start line yields a `SessionStart` with the normalized `resource_type` (upper-cased and validated; a present but unusable value becomes the internal `invalid` marker, which is routed as a non-Kubernetes type) and, for `WEB_APP` only, a `gwops` model validated key by key. A bad `gwops` object never changes the rest of the event; the connection is stored with TLS unknown and one warning carrying a reason code and the `conn_id`. Each request line yields an `ApiRequest` that carries both URL forms, the Kubernetes form and the web form, computed in `classify` so the raw URL never leaves it.
+2. **Choose the policy by connection.** The assembler reads the connection row first, then stores the request by the first matching row:
+
+   | Connection row when the request is processed | Stored as | URL | Headers kept | Kubernetes rules |
+   | --- | --- | --- | --- | --- |
+   | `resource_type` `KUBERNETES` | `kubectl` | Kubernetes form | `User-Agent`, `Kubectl-Command`, `Kubectl-Session` | yes |
+   | Start line processed, `resource_type` absent (including a pre-upgrade connection) | `kubectl` | Kubernetes form | same | yes |
+   | `WEB_APP`, or any other non-null type, including `invalid` | `web` | Web form | `User-Agent` only | no |
+   | No row, or only the minimal row an earlier request created (the request beat its start line) | `kubectl` (provisional) | Provisional form, the stricter of both | all four | yes |
+
+3. **Web form.** The path is normalized (fragment dropped, percent-decoded once, `//` collapsed, trailing `/` removed, an encoded `?` or `#` cuts the path and drops the query) and kept as is. There is no `proxy` truncation, no query allowlist and no path masking. Query keys that match `[A-Za-z0-9_.\[\]-]{1,64}` stay in plaintext; every value, every bare item and every other key is masked to at most a quarter of its characters (never more than four) plus its length, for example `token=ab…6(12)`. The result is capped at 4,096 characters. This stored form is what is displayed, searched with `q`, and exported. `pipeline/webmask.py` holds the masking and the provisional form.
+4. **Fail closed before the start line.** A request that arrives before its start line is stored in the **provisional form**: the Kubernetes path cut and key allowlist (`command=` is never stored) with the remaining values masked as above. When the start line then arrives, and only on its first processing, a non-`KUBERNETES` type converts that connection's earlier rows to `web`: the kubectl headers are cleared, the TLS modes are copied from the connection and the rows' `kube-api` findings are deleted. The URL is not re-derived (the raw URL is not kept), so a converted row keeps the provisional form. A `KUBERNETES` start line leaves the rows as stored. Under gwops the start line always comes first, so this path is for other shippers and for a lost start line.
+5. **First write wins.** `resource_type` and the `gwops` snapshot are written only on the first processing of a connection's start line, meaning no row exists or only the minimal row does. A repeated, redelivered or forged start line can neither change a stored type, fill a missing one or rewrite the snapshot, so it cannot turn a `KUBERNETES` connection into a `WEB_APP` one. At-least-once delivery from gwops replays identical bytes, so the rule changes nothing there.
+6. **Snapshot and TLS columns.** The validated `gwops` values (match, gateway id, app, managed flag, both TLS modes and ports) are stored on the `connections` row. The two modes are copied onto each of the connection's `api_requests` rows so the `scheme` and `upstream` filters need no join. `none`, `ambiguous`, an absent object and a rejected object all leave the modes NULL, which the UI shows as TLS unknown. The values are configured state at authentication, not proof of the negotiated mode.
+7. **Empty connections.** The idle sweep expires a `pending` connection with `resource_type = 'WEB_APP'` to `empty` instead of `error`, so a browser pre-connect or a refused `CONNECT` tunnel never becomes a visible failed connection. It logs `assembler.web_pending_hidden` (a count, debug level). SSH and Kubernetes behaviour is unchanged.
+8. **Detection scope.** `ApiRule.resource_types` defaults to `KUBERNETES`, and the assembler runs the API rules only on the Kubernetes-policy rows above. Web requests produce no findings. Kubectl discovery (`gc_is_discovery`) appears only in kubectl-source SQL, and the web visit grouping passes a predicate that is never true.
+9. **Views.** A web connection is one search row (`web_conns` source), keyed like a kubectl command by `c:<conn_id>` and placed by its first request. A **visit** (one user and one system, split by `KUBECTL_ACTIVITY_GAP_SECONDS` and `KUBECTL_ACTIVITY_MAX_SECONDS`) is computed on page view, as for kubectl activity, and nothing is cached. The visit view reads the request rows between its bounds and the connection snapshots of the connections involved.
+
+## Background Jobs
+
+Two APScheduler jobs run on the in-process asyncio scheduler. Both use `max_instances=1` and `coalesce=True`, so a slow run never overlaps itself and missed runs collapse into one.
+
+| Job id | Trigger | What it does |
+| --- | --- | --- |
+| `idle_finalize` | Every `max(5, min(IDLE_TIMEOUT_SECONDS, 30))` seconds | Seals reopenably every in-progress recording silent for at least `SESSION_MAX_IDLE_SECONDS`. Then expires `pending` connections whose `last_seen_at` is older than `SESSION_MAX_IDLE_SECONDS` into visible `error` session rows. |
+| `retention_purge` | Every 24 hours | Runs the age and size policies below. The first run is 24 hours after the process starts, not at startup, and the schedule is not persisted, so each restart resets the timer. |
+
+Startup runs, in order: schema creation and migrations, the startup sweep (re-adopt or remove provisional rows), then the ingest queue and consumer, the scheduler, and the syslog listener. The backfill is a one-off background task, not a scheduled job. It is started after the startup sweep and runs only when both `BACKFILL_ON_STARTUP` and `DETECTION_ENABLED` are true (see [Detecting on pre-existing recordings](Detection-Rules#detecting-on-pre-existing-recordings)). Shutdown stops the syslog listener, the backfill, the consumer and the scheduler, then closes the database.

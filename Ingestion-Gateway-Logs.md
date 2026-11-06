@@ -1,0 +1,288 @@
+## 1. Background — what you are actually shipping
+
+### 1.1 What the Gateway emits
+
+The Twingate L7 Gateway writes structured JSON audit logs to **stdout/stderr**.
+Among those lines are the session-recording chunks:
+
+```json
+{"logger":"gateway.audit","message":"session recording","ts":"…Z","user":{"username":"alice@corp"},"conn_id":"<uuid>","asciicast":"<v2 chunk>","asciicast_sequence_num":1}
+```
+
+plus the session-start line that carries the target system:
+
+```json
+{"logger":"gateway","message":"Authenticated connection","conn_id":"<uuid>","resource_address":"prod-db-01","user":{"username":"alice@corp"}}
+```
+
+The Gateway's last chunk for a connection has `"message":"session finished"`. Gatorcast
+treats it as the end of the recording and seals it immediately.
+
+**Gateway 2.0.0 renamed the loggers.** The lines above are what a preview Gateway (before
+2.0.0) emits. Gateway 2.0.0 emits the same lines under new `logger` values, and Gatorcast
+0.6.0 and later accepts both sets, so a fleet that mixes Gateway versions needs no extra
+configuration:
+
+| Line | Preview Gateway | Gateway 2.0.0 |
+| --- | --- | --- |
+| Recording chunk | `gateway.audit` | `session_recording` |
+| HTTP request audit (Kubernetes and web app) | `gateway.audit` | `audit` |
+| Connection start (`Authenticated connection`) | `gateway` | `system` |
+
+A 2.0.0 recording chunk looks like this:
+
+```json
+{"logger":"session_recording","ts":"…Z","user":{"username":"alice@corp"},"conn_id":"<uuid>","asciicast":"<v2 chunk>","asciicast_sequence_num":1}
+```
+
+A 2.0.0 Gateway sends an SSH recording in segments: a chunk about every 256 KB or 5 minutes,
+then a final chunk with `"message":"session finished"`. Gatorcast reassembles them like
+Kubernetes recordings. SSH chunk lines carry an `ssh` object, and Gatorcast reads only
+`ssh.channel.id` (a UUID string) from it: each SSH shell channel on a connection is stored as
+its own recording (see [Upgrading to 0.6.0](Upgrading#upgrading-to-060-gateway-200)).
+2.0.0 SSH audit events (logger `audit`, with an `ssh` object) and the Gateway's service and
+proxy-error lines are dropped.
+
+> **Upgrade order.** Upgrade Gatorcast to 0.6.0 **before** you move gwops to
+> `twingate/gateway:2.0.0` (gwops commit `b33cf59`) or upgrade any Gateway. A Gatorcast older
+> than 0.6.0 silently drops every 2.0.0 line yet still answers `2xx`, and gwops treats any
+> `2xx` as delivered, so those lines are lost with no error on either side.
+
+For Kubernetes access, the Gateway also emits one `gateway.audit` line per API
+request (`"message":"API request completed"` or `"API request failed"`, with no
+`asciicast`). Gatorcast stores these as allowlisted kubectl activity metadata (see
+[kubectl Activity](kubectl-Activity)). The audit line
+carries no `resource_address`, so Gatorcast joins each request to its cluster through
+the start line's `conn_id`. **Ship both.** If the start line never arrives, the request
+is stored with an unknown cluster; a start line that arrives later fills it in.
+
+For web apps, the Gateway acts as a Layer 7 reverse proxy and emits the **same** `API request
+completed` line for every HTTP request, on the same `conn_id` as its start line. The start line
+for a web app carries `"resource_type":"WEB_APP"`, and it is the only line that does: the request
+line has no resource fields. Gatorcast joins them by `conn_id` and stores web requests separately
+from kubectl ones (see [Web Apps](Web-Apps)). **Ship the start
+line**: without it a web request cannot be told from a kubectl request and is stored under the
+stricter provisional policy. The Gateway puts no TLS information on any line; the configured TLS
+badges come from the `gwops` object described in [§1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object).
+
+You do **not** need to filter these out of the Gateway's other output — Gatorcast
+classifies and drops everything it does not recognize. **Ship the Gateway's whole log
+stream; Gatorcast sorts it out.** The only hard requirement is that **whole lines arrive
+intact and untruncated** — asciicast chunks are multi-KB.
+
+What Gatorcast does with each line, as decided by `classify`:
+
+| Line | Match | Result |
+| --- | --- | --- |
+| Recording chunk | `logger` is `gateway.audit` or `session_recording` **and** `asciicast` is a non-null string, with an integer `asciicast_sequence_num` | Chunk for that `conn_id`; `message` of `session finished` also seals the recording. A chunk with a missing or non-integer sequence number is dropped. |
+| Start line | `logger` is `gateway` or `system`, `message` is `Authenticated connection` | Hidden pending connection, with the normalized `resource_type` (and, for `WEB_APP`, the optional `gwops` object). Needs a recording chunk (becomes a session) or an API audit line (becomes kubectl or web activity) within `SESSION_MAX_IDLE_SECONDS`, or it becomes a visible `error` session. A `WEB_APP` connection with neither expires hidden instead and never becomes an `error` session. |
+| API audit line | `logger` is `gateway.audit` or `audit`, no `asciicast`, `message` is `API request completed` or `API request failed` | Allowlisted metadata, deduplicated by `request_id`: kubectl activity or web activity, chosen from the connection's `resource_type`. |
+| Close line | `logger` is `gateway` or `system`, `message` is `Connection closed` or `Closed connection` | Seals the recording. A defensive fallback; the stock Gateway does not log a close event. |
+| Envelope record | No `logger`; `type` is `session_start`, `recording_chunk` or `session_end` | Same events as above, from the Gateway fork's recording sink. Additive; the recipes do not need it. |
+| Anything else | | Dropped as noise. |
+
+Every recognized line must also carry a `conn_id` made only of letters, digits, `_`, `.` and `-`
+(at most 128 characters), because it names the `.cast` file. A line with any other
+`conn_id` is dropped.
+
+Under systemd, the Gateway logs to journald under the identifier `gateway`
+(`SYSLOG_IDENTIFIER=gateway`). Confirm on any host with:
+
+```bash
+journalctl -t gateway -n 1 -o cat
+```
+
+### 1.2 The two front doors
+
+| Door | Default | Auth | Body | Use when |
+| --- | --- | --- | --- | --- |
+| **HTTP** `POST /ingest` | `:8080` (`HTTP_PORT`), the same port as the UI | `Authorization: Bearer $INGEST_TOKEN` (missing or wrong token: `401`) | NDJSON, single JSON object, JSON array, or newline-delimited text | Default. Works over any routed network; auth lets you expose it more safely. |
+| **Syslog TCP** | `:6514` (`SYSLOG_TCP_PORT`; `0` disables the listener) | **None** (rely on network position) | Syslog frames (octet-counted **or** newline-delimited); the `<PRI>` header is skipped automatically | Your shipper already speaks syslog (rsyslog `omfwd`, Docker syslog driver). Bind it to an internal interface only. |
+
+Key behaviors that make the recipes simple:
+
+- **The HTTP door is tolerant.** One malformed line never fails the batch. A request with a
+  valid token returns `200` with a JSON body of counts, even if some or all lines were dropped
+  (see [The `/ingest` response](Ingestion-Gateway-Logs#the-ingest-response)). **A shipper must accept any `2xx`**; an
+  older Gatorcast returned `204 No Content`. The body is split by
+  `Content-Type`: `application/json` is parsed as **one** JSON document (an object or an
+  array of objects); any other type (`application/x-ndjson`, `text/plain`, none) is read
+  line by line. Do not send multi-line NDJSON as `application/json` — it is not one valid
+  JSON document, so the whole body is dropped. The recipes use
+  `application/x-ndjson`.
+- **Collector envelopes are unwrapped automatically.** If a shipper wraps each
+  line as `{"log":"<original>","stream":"stdout"}` (Docker's and many log
+  collectors' default), Gatorcast recovers the inner Gateway line for you, on both the
+  line-by-line and the `application/json` paths. Only a top-level string field named
+  `log` on an object with no `logger` is unwrapped; other wrapper shapes (for example
+  `{"message":"…"}`) are dropped. This is what makes the Docker and Kubernetes recipes
+  nearly config-free.
+- **Syslog TCP is TCP-only and unauthenticated.** Never publish `6514` on a
+  public interface. UDP is never accepted (it would truncate multi-KB chunks). The
+  framing is detected per message: RFC 6587 octet-counting (`<len> <msg>`) or a
+  newline-delimited line (LF or CRLF). Gatorcast reads the JSON from the first `{`
+  in each message, so the `<PRI>` header of both RFC 5424 and BSD syslog is skipped. Gatorcast
+  closes a connection that declares a frame over 16 MiB or a length prefix of more than 10
+  digits, refuses connections beyond 128 concurrent, and reaps one that is silent for
+  300 s. The shipped `docker-compose.yml` publishes the port as `127.0.0.1:6514`; change
+  `127.0.0.1` to your internal interface address before pointing a remote shipper at it.
+- **Lines are split on `\n` only.** On the line-by-line path, a body is split on the line feed
+  alone (one trailing `\r` is dropped). Unicode line separators (U+0085, U+2028, U+2029) inside a
+  JSON string, such as a header value or terminal output, do not split a line, so a user
+  cannot tear their own audit line into unparseable fragments.
+- **Non-JSON lines in a batch are dropped without failing it.** A line such as Go's
+  `http: proxy error: tls: failed to verify certificate: …` (emitted just before the audit line
+  for the 502 it caused) is dropped with a `normalize.drop` warning. The batch still returns
+  `200` and its other lines are kept; the dropped line shows up as `not_json` in the counts.
+- **An unparseable line is logged, not stored.** Gatorcast logs `normalize.drop` with the
+  line length (never the content) and drops the line. A length at or near `49152` is the
+  tell for journald splitting (see the warning in [§2.1](Ingestion-systemd-VM#21-journald--http-shipper-recommended-self-contained)).
+
+#### The `/ingest` response
+
+A request with a valid token returns `200` and `application/json`. The body holds counts only,
+never line content:
+
+```json
+{
+  "accepted": 3,
+  "dropped": 2,
+  "accepted_by_kind": {"ApiRequest": 1, "RecordingChunk": 2},
+  "dropped_by_reason": {"noise": 1, "not_json": 1},
+  "noise_by_logger": {"other": 1}
+}
+```
+
+- `accepted`: lines classified into an event and queued. `accepted_by_kind` splits it by event
+  type: `RecordingChunk`, `SessionStart`, `SessionEnd`, `ApiRequest`.
+- `dropped`: non-blank lines that produced no event. `dropped_by_reason` splits it:
+  - `not_json`: not a JSON object (a Go `http: proxy error`, a klog line, a collector wrapper
+    with no JSON inside).
+  - `noise`: valid JSON that is not a kind of line Gatorcast keeps (service lines, SSH audit
+    events). A line whose `logger` or `message` is not a string is also `noise`.
+  - `rejected`: a recognised recording, audit or start line that was malformed (a bad
+    `conn_id` or sequence number). A likely lost recording or request.
+  - `classify_error`: an internal error classifying that one line. The batch is unaffected.
+  - `normalize_error`: an internal error reading that one line. The batch is unaffected.
+- `noise_by_logger` splits `noise` (only) by the line's `logger`: `gateway`, `gateway.audit`,
+  `system`, `audit`, `session_recording`, `missing` (no string `logger`) or `other`. An unknown
+  logger name is never echoed back. `rejected` lines are not split here.
+- The three maps list only non-zero entries. Blank lines are not counted. A bad or missing
+  token still returns `401`.
+
+The same counts are logged as one `ingest.http` line per batch. A large batch is processed
+without stalling the UI or the syslog listener. The syslog listener has no response, so it
+logs an `ingest.syslog` line with the same counts every 1000 messages or 60 seconds (whichever
+comes first, checked as a message arrives) and again when the connection closes. A shipper
+that holds one connection open for days is therefore visible in the logs while it runs.
+
+**Reading the counts.** Some noise is normal: an unfiltered Gateway stream includes service
+lines under `gateway` or `system`, and 2.0.0 SSH audit events under `audit`. Two signals are
+not normal:
+
+- `rejected` above `0`: the Gateway sent a line Gatorcast recognised but could not parse, so
+  a recording chunk, request or connection start was probably lost. The specific reason is
+  logged at debug level only (`classify.drop`).
+- High `noise` under a logger you did not expect (`other` or `missing`, or
+  `session_recording` when recordings should be arriving): a Gateway log-format change.
+
+A batch where `accepted` is `0` and `dropped` is not has delivered nothing.
+
+### 1.3 Reachability — a caveat that bites everyone
+
+The Gateway is a **server-side component, not a Twingate Client**, so it has **no
+overlay connectivity**. Reaching Gatorcast is ordinary network egress from the
+Gateway host. If your Gatorcast is only reachable *through* Twingate (e.g.
+self-hosted at home behind a connector), the Gateway cannot reach it on the
+overlay. Options, covered in [§9](Ingestion-Private-Gatorcast#9-reaching-a-self-hosted-or-private-gatorcast).
+
+Throughout the ingestion pages the placeholders are:
+
+- `GATORCAST_HTTP` → e.g. `https://gatorcast.internal.example.com:8080`
+- `GATORCAST_HOST` / `6514` → the syslog TCP listener
+- `INGEST_TOKEN` → the value from Gatorcast's `.env`
+
+> **TLS.** Gatorcast itself serves plain HTTP (it has no TLS settings). The `https://`
+> URLs in the ingestion pages assume a TLS-terminating reverse proxy in front of it, and `:8080` in
+> the examples stands for whatever port that proxy listens on. Without a proxy, use
+> `http://` and Gatorcast's own port, and keep it on a trusted network, because the bearer
+> token and the recordings then cross the wire in the clear. The Fluent Bit recipe in [§7.3](Ingestion-Kubernetes#73-output-to-gatorcast)
+> sets `tls On` for the same reason; turn it off if you point it at Gatorcast directly.
+
+### 1.4 gwops filtering and the `gwops` object
+
+**gwops** is a wrapper that runs the Twingate Gateway as a child process, spools the stderr
+lines it keeps, and batch-POSTs them to Gatorcast's `POST /ingest` as `application/x-ndjson`
+(up to 500 lines or 16 MiB per POST, at least once, so lines can be redelivered byte-identical).
+Gatorcast tolerates that redelivery: request lines are deduplicated by `request_id`, and a
+repeated start line never rewrites what its first processing stored. The rest of this section
+describes gwops as of its backlog item B-20 and live Gateway web-app behaviour notes. Check what your
+gwops build does before relying on any of it.
+
+**What gwops ships (the B-20 allowlist).** gwops decides on the parsed line, before it spools,
+so `/ingest` receives only audit and session data. A line is shipped only if it is at most
+16 MiB, starts with `{`, is valid UTF-8, parses as one JSON object, and matches one of:
+
+| Kept line | Rule | Covers |
+| --- | --- | --- |
+| Session recording | `logger == "gateway.audit"` and `asciicast` is a string | SSH and Kubernetes `session recording` / `session finished` |
+| HTTP audit | `logger == "gateway.audit"`, no `asciicast`, `message` is `API request completed` or `API request failed` | Kubernetes requests and web-app requests |
+| Connection start | `logger == "gateway"` and `message == "Authenticated connection"` | Every resource type. Gatorcast's only source of `resource_type` and `resource_address`. |
+
+The logger names in this table are the preview Gateway's. Gateway 2.0.0 uses `session_recording`,
+`audit` and `system` for the same three lines (see [§1.1](Ingestion-Gateway-Logs#11-what-the-gateway-emits)).
+gwops commit `b33cf59` moves gwops to `twingate/gateway:2.0.0`. Before you deploy a gwops build
+that targets 2.0.0, **upgrade Gatorcast to 0.6.0 first**: an older Gatorcast drops every 2.0.0
+line while still answering `2xx`, which gwops counts as delivered. Check that your gwops build's
+allowlist covers the logger names your Gateway version emits.
+
+Everything else is dropped and counted by gwops without logging its content: non-JSON lines
+(Go `http: proxy error`, klog, panics), token and listener errors, every other `gateway`
+service line, the operational error lines the SSH backend logs under the `gateway.audit` name,
+and SSH audit events (which log `env` values and full `exec` commands). A line over 16 MiB is
+dropped whole, and that recording is lost. gwops reports the counts in its `/status` under
+`shipper.dropped_lines`. Gatorcast still drops the same lines itself, as defence in depth and
+for shippers that do not filter, so an unfiltered stream is safe to send. If a gwops build does
+not filter yet, expect those extra lines in `/ingest` batches, as `noise` and `not_json` in the
+response counts (see [The `/ingest` response](Ingestion-Gateway-Logs#the-ingest-response)), and `normalize.drop`
+warnings in Gatorcast's log.
+
+**What a kept line contains.** Kept lines are forwarded byte for byte; nothing is redacted. A
+web-app request line therefore holds the client's `Authorization`, `Cookie` and `X-Api-Key`
+values, the response's `Set-Cookie` values and the full URL including any query string. gwops
+keeps these at rest in its spool and sends them to Gatorcast. Gatorcast reads only `User-Agent`
+from web requests (and `Kubectl-*` from Kubernetes ones) and stores none of the rest, but the
+values still cross the wire. **Use TLS between gwops and Gatorcast**: point gwops at an
+`https://` URL on a TLS-terminating reverse proxy in front of Gatorcast (see the TLS note in
+[§1.3](Ingestion-Gateway-Logs#13-reachability--a-caveat-that-bites-everyone)). The gwops demo compose network uses plain HTTP, which is not appropriate beyond a lab.
+
+**The `gwops` object on `WEB_APP` start lines.** When Gatorcast delivery is configured on gwops
+(`recording.enabled` with a `gatorcast_url`), gwops adds one `gwops` object to the Gateway's own
+`Authenticated connection` line for every `WEB_APP` connection. It is spliced in before the
+line's closing brace, so every Gateway byte is unchanged. No other line type is changed, and
+there is no separate record.
+
+```json
+{"logger":"gateway","message":"Authenticated connection","conn_id":"<uuid>","resource_type":"WEB_APP","resource_address":"wiki.example.test","user":{"id":"u-1","username":"you@corp"},
+ "gwops":{"schema":1,"gateway_id":"R2F0ZXdheToxMjk0","match":"exact","app":"wiki","managed":true,
+          "downstream_tls":"tls13","downstream_port":443,"upstream_tls":"verify_full","upstream_port":443}}
+```
+
+| Field | Notes |
+| --- | --- |
+| `schema` | Must be `1`. A newer schema reads as TLS unknown until Gatorcast is upgraded. |
+| `gateway_id` | Opaque Twingate gateway id, or `null` before gwops has created or adopted the Gateway. |
+| `match` | `exact`, `none` (no web app at that address on this gateway, or gwops had not yet read the tenant) or `ambiguous` (more than one). The fields below are present for `exact` only. |
+| `app`, `managed` | gwops' name for the app (the tenant resource name for an app gwops does not declare), and whether gwops declares it. |
+| `downstream_tls` | `tls13` or `none`: the client-facing leg. |
+| `upstream_tls` | `verify_full`, `verify_ca`, `insecure` or `none`: the app-facing leg. |
+| `downstream_port`, `upstream_port` | Integers from 1 to 65535. |
+
+Gatorcast reads the object only on `WEB_APP` start lines, only these keys, and ignores every
+other key. An invalid object (wrong type, unknown value, bad port, wrong schema) is ignored
+and logged as one `classify.gwops_rejected` warning with a reason code and the `conn_id`, and
+the connection is stored with TLS unknown; the connection itself is never dropped. A line with
+no object is normal and logs nothing. The values are written once, when the start line is first
+processed, and are the configuration gwops read at that moment, not proof of the negotiated TLS
+mode. Other shippers (rsyslog, Vector, the Docker syslog driver) never add the object, so their
+web connections show TLS unknown.
