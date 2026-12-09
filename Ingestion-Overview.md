@@ -17,7 +17,7 @@ Gatorcast is push-only: it exposes two front doors and waits. Both feed the same
 
 **Syslog TCP.** TCP only; UDP is never accepted, because asciicast lines are multi-KB and must not be truncated. Octet-counted (RFC 6587) and newline-delimited framing are both accepted and detected per message. A frame over 16 MiB closes the connection, at most 128 connections are served at once, and a connection idle for 5 minutes is closed.
 
-**Both doors** strip a syslog `<PRI>` header and unwrap a Docker `{"log": "...", "stream": "..."}` envelope before parsing. After that, only three kinds of line are kept: recording chunks, `Authenticated connection` lines, and API request audits (Kubernetes and web-app requests alike). Everything else is dropped by design, and counted (see below).
+**Both doors** strip a syslog `<PRI>` header and unwrap a Docker `{"log": "...", "stream": "..."}` envelope before parsing. The envelope is unwrapped only when the outer object has neither a `logger` nor a `category` key, so a wrapper that carries its own `category` is not unwrapped (it is counted as `noise_by_category.other`). After that, only three kinds of line are kept: recording chunks, `Authenticated connection` lines, and API request audits (Kubernetes and web-app requests alike). Everything else is dropped by design, and counted (see below).
 
 ## Supported Gateway versions
 
@@ -33,6 +33,28 @@ Gateway 2.0.0 renamed the loggers. Gatorcast accepts both sets of names, so a fl
 
 **Upgrade Gatorcast before you upgrade the Gateway or gwops to 2.0.0.** A Gatorcast older than 0.6.0 drops every 2.0.0 line and still answers `2xx`, and gwops treats any `2xx` as delivered, so those lines are lost with no error. See [Upgrading to 0.6.0](Upgrading#upgrading-to-060-gateway-200).
 
+## Line formats: logger-keyed and category-keyed
+
+Gatorcast 0.7.0 and later accepts two line formats and decides which one a line is from its own keys, so one Gateway can send both and a mixed fleet needs no configuration.
+
+| | Logger-keyed | Category-keyed |
+| --- | --- | --- |
+| Emitted by | Every released Gateway (preview and 2.0.0), and the system lines of newer builds | Newer Gateway builds, for audit and session-recording lines |
+| Name key | `logger` | `category` (`audit` or `session_recording`) |
+| Event key | `message` | `event` (audit lines only) |
+| Schema `version` | not checked | must be `"1"` |
+| End of recording | `message` is `session finished` | `asciicast_final` is `true` |
+
+- **A line with a `logger` key is always logger-keyed**, whatever else it carries. Behaviour for these lines is unchanged from 0.6.0.
+- **A line with no `logger` key and a `category` key is category-keyed.** On it `message` is never read, and `asciicast_final` is never read on a logger-keyed line. A category-keyed line with a `version` other than `"1"` is counted `rejected`.
+- **`Authenticated connection` is still a logger-keyed `system` line** on the newer Gateway builds, so a single Gateway emits both formats.
+- **Everything downstream is format-agnostic.** A category-keyed recording chunk or HTTP audit becomes the same event as its logger-keyed twin, so recordings, kubectl activity and web activity are stored the same way.
+- **Other category-keyed lines are dropped as noise**: SSH audit events and operational errors, PostgreSQL audit lines (`pg.*`, until PostgreSQL support lands) and any category other than `audit` or `session_recording`.
+
+The line shapes are in [What the Gateway emits](Ingestion-Gateway-Logs#category-keyed-lines-newer-gateway-builds).
+
+**Your shipper has to forward category-keyed lines too.** The recipes on the pages below forward the Gateway's whole stream and need no change. A shipper that filters by logger name does: gwops's filter keeps lines by their `logger` key and drops category-keyed lines until it is changed, so every recording and request from a newer Gateway is lost before it reaches Gatorcast. See [§1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object) and [Every connection shows as failed after a Gateway upgrade](Troubleshooting#every-connection-shows-as-failed-after-a-gateway-upgrade).
+
 ## The `/ingest` response
 
 A request with a valid token returns `200` and a JSON body of counts. The body never contains line content.
@@ -43,7 +65,8 @@ A request with a valid token returns `200` and a JSON body of counts. The body n
   "dropped": 2,
   "accepted_by_kind": {"ApiRequest": 1, "RecordingChunk": 2},
   "dropped_by_reason": {"noise": 1, "not_json": 1},
-  "noise_by_logger": {"other": 1}
+  "noise_by_logger": {"other": 1},
+  "noise_by_category": {}
 }
 ```
 
@@ -52,15 +75,17 @@ A request with a valid token returns `200` and a JSON body of counts. The body n
 | `accepted` | Lines classified into an event and queued. |
 | `dropped` | Non-blank lines that produced no event. |
 | `accepted_by_kind` | `accepted`, by event type: `RecordingChunk`, `SessionStart`, `SessionEnd`, `ApiRequest`. |
-| `dropped_by_reason` | `dropped`, by reason: `not_json` (not a JSON object), `noise` (valid JSON that is not a kind of line Gatorcast keeps), `rejected` (a recognised recording, audit or start line that was malformed, such as a bad `conn_id` or sequence number; likely a lost recording or request), `classify_error` (an internal error classifying that line), `normalize_error` (an internal error reading that line). |
+| `dropped_by_reason` | `dropped`, by reason: `not_json` (not a JSON object), `noise` (valid JSON that is not a kind of line Gatorcast keeps), `rejected` (a recognised recording, audit or start line that was malformed, such as a bad `conn_id` or sequence number, or a category-keyed line with a `version` other than `"1"`; likely a lost recording or request), `classify_error` (an internal error classifying that line), `normalize_error` (an internal error reading that line). |
 | `noise_by_logger` | `noise` only, by the line's `logger`: `gateway`, `gateway.audit`, `system`, `audit`, `session_recording`, `missing` (no string `logger`) or `other`. An unknown logger name is never echoed. `rejected` lines are not broken down here. |
+| `noise_by_category` | The category-keyed share of `noise`, by the line's `category`: `audit`, `session_recording` or `other` (an unknown or non-string value). A category value is never echoed. Always present, `{}` when empty. These lines have no `logger`, so each is also counted under `missing` in `noise_by_logger`. |
 
-The three maps list only non-zero entries. Blank lines are not counted. A batch with `accepted` of `0` and `dropped` above `0` delivered nothing. A line whose `logger` or `message` is not a string is counted as `noise` (`missing` when it is the `logger`). One bad line never fails a batch, and a large batch does not stall the web UI or the syslog listener while it is processed. The same counts are logged as one `ingest.http` line per batch. The syslog listener has no response, so it logs an `ingest.syslog` line with the same counts every 1000 messages or 60 seconds, whichever comes first (checked as a message arrives), and again when the connection closes. A long-lived shipper connection is therefore visible while it is open.
+The maps list only non-zero entries, except that `noise_by_category` is always present. Blank lines are not counted. A batch with `accepted` of `0` and `dropped` above `0` delivered nothing. A line whose `logger` or `message` is not a string is counted as `noise` (`missing` when it is the `logger`). One bad line never fails a batch, and a large batch does not stall the web UI or the syslog listener while it is processed. The same counts are logged as one `ingest.http` line per batch. The syslog listener has no response, so it logs an `ingest.syslog` line with the same counts every 1000 messages or 60 seconds, whichever comes first (checked as a message arrives), and again when the connection closes. A long-lived shipper connection is therefore visible while it is open.
 
-Some noise is normal. An unfiltered Gateway stream carries service lines under `gateway` or `system`, and 2.0.0 SSH audit events under `audit`. Two signals are not normal:
+Some noise is normal. An unfiltered Gateway stream carries service lines under `gateway` or `system`, 2.0.0 SSH audit events under `audit`, and, from a newer Gateway, SSH audit events and PostgreSQL `pg.*` lines under `noise_by_category.audit`. Three signals are not normal:
 
 - **`rejected` above `0`.** The Gateway sent a recognised line that Gatorcast could not parse, so a recording chunk, request or connection start was probably lost.
 - **High `noise` under a logger you did not expect.** A batch with high `noise` under `other` or `missing`, or noise that suddenly appears under `session_recording` or `gateway.audit` when it did not before, can mean the Gateway changed its log format.
+- **`noise_by_category.session_recording` above `0`, or `accepted` flat while `noise_by_category.audit` rises.** A category-keyed recording line that is noise has no string `asciicast`. Rising `audit` noise with nothing accepted usually means the batch holds only SSH or `pg.*` events. If `accepted_by_kind` holds only `SessionStart` (never `RecordingChunk` or `ApiRequest`) and `noise_by_category` stays empty, the shipper is dropping the category-keyed lines before they reach Gatorcast.
 
 See [Recordings missing after a Gateway upgrade](Troubleshooting#recordings-missing-after-a-gateway-upgrade).
 

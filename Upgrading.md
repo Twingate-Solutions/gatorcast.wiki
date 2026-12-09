@@ -7,6 +7,12 @@ docker compose up -d
 
 The `gatorcast-data` named volume (SQLite database + `.cast` files) persists across container replacements. Schema changes are applied automatically on start; there is no manual migration step.
 
+To pin to a specific version, change the image tag in `docker-compose.yml`:
+
+```yaml
+image: ghcr.io/twingate-solutions/gatorcast:v0.7.0
+```
+
 ## Upgrading to the kubectl activity release
 
 **Back up the `/data` volume before upgrading** (see [Where is my data?](Troubleshooting#where-is-my-data)). On first start the service runs a one-time database migration (`PRAGMA user_version` 0 to 1). Once applied, it never runs again. There is no down-migration: to roll back, restore your backup.
@@ -59,8 +65,26 @@ What to expect afterwards:
 - **Redeliveries and conflicts.** A repeated chunk with identical content is ignored as a redelivery, also after a restart and also after the idle backstop has sealed the recording. A redelivery of a sealed recording leaves it sealed: the file is not rewritten, so with encryption on it is not left as plaintext. A repeated sequence number with different content keeps the first chunk and logs `assembler.seq_conflict` (recording id, sequence number and lengths only, never content). A conflicting final chunk does not seal the recording, and never seals another channel's recording.
 - **Two new `sessions` columns, `parent_conn_id` and `stream`, are added automatically on first start.** There is no manual step. Existing rows keep both empty.
 
-To pin to a specific version, change the image tag in `docker-compose.yml`:
+## Upgrading to 0.7.0 (category-keyed lines)
 
-```yaml
-image: ghcr.io/twingate-solutions/gatorcast:v0.6.0
-```
+There is no manual step, no schema change and no new setting. Back up the `/data` volume first, as for any upgrade.
+
+Newer Gateway builds write their audit and session-recording lines with a `category` key instead of `logger` (see [Line formats](Ingestion-Overview#line-formats-logger-keyed-and-category-keyed)). 0.7.0 accepts both formats, decided per line. A line with a `logger` key is handled exactly as in 0.6.0, so preview and 2.0.0 Gateways keep working without any change.
+
+**Order.** Gatorcast 0.7.0 still accepts every line 0.6.0 accepted, so upgrade it first:
+
+1. Pull and start Gatorcast 0.7.0 (`docker compose pull && docker compose up -d`).
+2. Then move the Gateways. If you ship through gwops, the gwops filter must also be changed to keep category-keyed lines before a newer Gateway sits behind it (see below).
+
+**gwops dependency.** gwops's filter keeps lines by their `logger` key. A category-keyed line has no `logger`, so an unchanged gwops drops every category-keyed recording and request audit and forwards only `Authenticated connection` lines. Gatorcast then shows every SSH and Kubernetes connection as a failed connection. This is a gwops change, not a Gatorcast one; details are in [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object). Shippers that forward the whole Gateway stream (the recipes in this wiki) need no change.
+
+What to expect afterwards:
+
+- **`/ingest` and `ingest.syslog` report `noise_by_category`.** The `/ingest` response, the `ingest.http` log line and the `ingest.syslog` log line gain a fourth map. It splits the category-keyed share of `noise` by `category` (`audit`, `session_recording`, `other`), is always present and is `{}` when empty. A script that reads the response by key is unaffected; one that compares the whole body must allow the new key. See [The `/ingest` response](Ingestion-Overview#the-ingest-response).
+- **A category-keyed recording ends on `asciicast_final`.** A segment with `asciicast_final` of `true` seals the recording at once, as `session finished` does on logger-keyed lines. If the field is missing or not a JSON boolean, the recording seals on the idle backstop instead.
+- **A schema `version` other than `"1"` is `rejected`.** A category-keyed recording or request line with any other `version` is dropped and counted as `rejected`.
+- **PostgreSQL connections expire hidden.** A connection whose `resource_type` is `POSTGRESQL` that delivers no chunk or request within `SESSION_MAX_IDLE_SECONDS` becomes a hidden `empty` connection, like `WEB_APP`, instead of a visible failed-connection row. PostgreSQL audit lines (`pg.*`) are dropped as noise until PostgreSQL support lands. Failed-connection rows already created for PostgreSQL connections are not changed by the upgrade.
+- **Collector unwrap is narrower.** A `{"log": "..."}` wrapper is unwrapped only when the outer object has neither a `logger` nor a `category` key. A wrapper with its own `category` is not unwrapped and is counted as `noise_by_category.other`.
+- **The Gateway's `REDACTED` header values change nothing.** Newer Gateways write `REDACTED` for the values of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`. Gatorcast never read or stored those headers.
+
+If every connection shows as failed after a Gateway upgrade, see [Every connection shows as failed after a Gateway upgrade](Troubleshooting#every-connection-shows-as-failed-after-a-gateway-upgrade).

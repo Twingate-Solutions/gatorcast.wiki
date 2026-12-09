@@ -17,7 +17,7 @@ The [README](https://github.com/Twingate-Solutions/gatorcast#readme) has the qui
 
 ## Ingestion
 
-- [Overview](Ingestion-Overview): the two front doors, supported Gateway versions, the `/ingest` response, and picking a recipe
+- [Overview](Ingestion-Overview): the two front doors, supported Gateway versions, the logger-keyed and category-keyed line formats, the `/ingest` response, and picking a recipe
 - [What the Gateway emits](Ingestion-Gateway-Logs): log line shapes, front-door details, reachability, gwops
 - Recipes: [systemd VM](Ingestion-systemd-VM) · [Terraform (AWS, GCP, Azure)](Ingestion-Terraform) · [Docker](Ingestion-Docker) · [Kubernetes](Ingestion-Kubernetes)
 - [Manual test with curl](Ingestion-Manual-Test)

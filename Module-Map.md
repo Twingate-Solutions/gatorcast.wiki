@@ -10,8 +10,9 @@ All code is under `src/gatorcast/`.
 | `crypto.py` | `Cryptor`: AES-256-GCM with HKDF-derived keys (cast and sidecar contexts) |
 | `ingest/http.py` | `POST /ingest` (bearer auth, JSON or line-delimited bodies) |
 | `ingest/syslog_tcp.py` | Syslog TCP listener: octet-counted and newline framing, connection and frame limits |
-| `ingest/normalize.py` | Raw line to JSON object: syslog header strip, collector unwrap |
-| `pipeline/classify.py` | Line to event; `conn_id` validation; allowlisted headers; both stored-URL forms; `resource_type` normalization; validation of the `gwops` object |
+| `ingest/normalize.py` | Raw line to JSON object: syslog header strip, collector unwrap (only when the object has neither `logger` nor `category`) |
+| `ingest/counts.py` | Front-door classification and intake counts: accepted by kind, dropped by reason, `noise_by_logger` and `noise_by_category` (fixed key sets) |
+| `pipeline/classify.py` | Line to event for both line formats (logger-keyed and category-keyed, decided per line); `conn_id` validation; allowlisted headers; both stored-URL forms; `resource_type` normalization; validation of the `gwops` object |
 | `pipeline/urlnorm.py` | Shared URL normalization used by `classify` and `detect`; replaces lone surrogates |
 | `pipeline/webmask.py` | Web URL storage form (unmasked path, masked query), the `mask_value` function, and the provisional form for requests that beat their start line |
 | `pipeline/assembler.py` | Per-`conn_id` buffers, connection lifecycle, reassembly, sealing, idle sweep, startup sweep |

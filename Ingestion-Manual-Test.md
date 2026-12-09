@@ -16,11 +16,11 @@ every line was kept. Read the body. For the request above it should look like th
 three lines accepted:
 
 ```json
-{"accepted":3,"dropped":0,"accepted_by_kind":{"RecordingChunk":1,"SessionEnd":1,"SessionStart":1},"dropped_by_reason":{},"noise_by_logger":{}}
+{"accepted":3,"dropped":0,"accepted_by_kind":{"RecordingChunk":1,"SessionEnd":1,"SessionStart":1},"dropped_by_reason":{},"noise_by_logger":{},"noise_by_category":{}}
 ```
 
 A non-zero `dropped` says why (`dropped_by_reason`) and, for `noise`, under which logger
-(`noise_by_logger`). A `401` means the bearer token is missing or wrong. If the session does
+(`noise_by_logger`) and, for a category-keyed line, which category (`noise_by_category`). A `401` means the bearer token is missing or wrong. If the session does
 not appear, check the counts first, then Gatorcast's logs for `normalize.drop` (a line that
 is not a JSON object) and the `ingest.http` line for the batch.
 
@@ -38,12 +38,39 @@ curl -sS -X POST "https://gatorcast.internal.example.com:8080/ingest" \
 Expect `"accepted":2` and `"RecordingChunk":1,"SessionStart":1`. On a Gatorcast older than
 0.6.0 the same request returns success with nothing stored.
 
+The same test with a **category-keyed** recording line (Gatorcast 0.7.0 and later) has no `logger`,
+carries `category`, `version` and `asciicast_final`, and ends the recording with `"asciicast_final":true`
+instead of a `Connection closed` line. The start line stays logger-keyed. The third line is a
+category-keyed PostgreSQL event, which Gatorcast drops as noise on purpose. A heredoc keeps the JSON
+readable:
+
+```bash
+curl -sS -X POST "https://gatorcast.internal.example.com:8080/ingest" \
+  -H "Authorization: Bearer <your INGEST_TOKEN>" \
+  -H "Content-Type: application/x-ndjson" \
+  --data-binary @- <<'EOF'
+{"logger":"system","message":"Authenticated connection","conn_id":"test-003","resource_type":"SSH","resource_address":"demo-host-3","user":{"username":"you@corp"}}
+{"category":"session_recording","version":"1","conn_id":"test-003","user":{"username":"you@corp"},"asciicast":"{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1718700000}\n[0.5,\"o\",\"hello from a category-keyed line\\r\\n\"]","asciicast_sequence_num":1,"asciicast_final":true}
+{"category":"audit","event":"pg.query","version":"1","conn_id":"test-003"}
+EOF
+```
+
+Expect this body, with the `pg.query` line counted under `noise_by_category`:
+
+```json
+{"accepted":2,"dropped":1,"accepted_by_kind":{"RecordingChunk":1,"SessionStart":1},"dropped_by_reason":{"noise":1},"noise_by_logger":{"missing":1},"noise_by_category":{"audit":1}}
+```
+
+The recording `test-003` is complete as soon as it is processed, because `asciicast_final` seals it.
+On a Gatorcast older than 0.7.0 the same request stores only the pending connection, which
+expires to a failed-connection row.
+
 The start line creates a hidden pending connection, and the chunk promotes it to a
 session. The recording is written to disk and playable as soon as its chunk is
 processed. The trailing close event seals it to *complete* immediately. The stock
 Gateway does not log a close event; its real end signal is a recording chunk whose
-`message` is `"session finished"` (emitted by the recorder on session stop), which
-also seals the recording. With neither, the recording still seals via the idle
+`message` is `"session finished"` (emitted by the recorder on session stop) or, on a
+category-keyed line, `"asciicast_final": true`, which also seals the recording. With neither, the recording still seals via the idle
 backstop after `SESSION_MAX_IDLE_SECONDS` (default 1 h), and a later chunk reopens it.
 
 To smoke-test web-app ingestion, send a `WEB_APP` start line (with a `gwops` object) and one

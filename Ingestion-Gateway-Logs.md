@@ -48,6 +48,10 @@ proxy-error lines are dropped.
 > than 0.6.0 silently drops every 2.0.0 line yet still answers `2xx`, and gwops treats any
 > `2xx` as delivered, so those lines are lost with no error on either side.
 
+**Newer Gateway builds write audit and session-recording lines a third way**, keyed by
+`category` instead of `logger` (see [Category-keyed lines](Ingestion-Gateway-Logs#category-keyed-lines-newer-gateway-builds)
+below). Gatorcast 0.7.0 and later accepts them alongside the logger-keyed lines above.
+
 For Kubernetes access, the Gateway also emits one `gateway.audit` line per API
 request (`"message":"API request completed"` or `"API request failed"`, with no
 `asciicast`). Gatorcast stores these as allowlisted kubectl activity metadata (see
@@ -74,16 +78,18 @@ What Gatorcast does with each line, as decided by `classify`:
 
 | Line | Match | Result |
 | --- | --- | --- |
-| Recording chunk | `logger` is `gateway.audit` or `session_recording` **and** `asciicast` is a non-null string, with an integer `asciicast_sequence_num` | Chunk for that `conn_id`; `message` of `session finished` also seals the recording. A chunk with a missing or non-integer sequence number is dropped. |
-| Start line | `logger` is `gateway` or `system`, `message` is `Authenticated connection` | Hidden pending connection, with the normalized `resource_type` (and, for `WEB_APP`, the optional `gwops` object). Needs a recording chunk (becomes a session) or an API audit line (becomes kubectl or web activity) within `SESSION_MAX_IDLE_SECONDS`, or it becomes a visible `error` session. A `WEB_APP` connection with neither expires hidden instead and never becomes an `error` session. |
-| API audit line | `logger` is `gateway.audit` or `audit`, no `asciicast`, `message` is `API request completed` or `API request failed` | Allowlisted metadata, deduplicated by `request_id`: kubectl activity or web activity, chosen from the connection's `resource_type`. |
+| Recording chunk | Logger-keyed: `logger` is `gateway.audit` or `session_recording` **and** `asciicast` is a non-null string, with an integer `asciicast_sequence_num`. Category-keyed: no `logger`, `category` is `session_recording`, `version` is `"1"`, `asciicast` is a string, with an integer `asciicast_sequence_num`. | Chunk for that `conn_id`. A `message` of `session finished` (logger-keyed) or `asciicast_final` of `true` (category-keyed) also seals the recording. A chunk with a missing or non-integer sequence number is dropped. |
+| Start line | `logger` is `gateway` or `system`, `message` is `Authenticated connection` (logger-keyed in every Gateway generation) | Hidden pending connection, with the normalized `resource_type` (and, for `WEB_APP`, the optional `gwops` object). Needs a recording chunk (becomes a session) or an API audit line (becomes kubectl or web activity) within `SESSION_MAX_IDLE_SECONDS`, or it becomes a visible `error` session. A `WEB_APP` or `POSTGRESQL` connection with neither expires hidden instead and never becomes an `error` session. |
+| API audit line | Logger-keyed: `logger` is `gateway.audit` or `audit`, no `asciicast`, `message` is `API request completed` or `API request failed`. Category-keyed: no `logger`, `category` is `audit`, `version` is `"1"`, no `asciicast`, `event` is `API request completed` or `API request failed`. | Allowlisted metadata, deduplicated by `request_id`: kubectl activity or web activity, chosen from the connection's `resource_type`. |
 | Close line | `logger` is `gateway` or `system`, `message` is `Connection closed` or `Closed connection` | Seals the recording. A defensive fallback; the stock Gateway does not log a close event. |
 | Envelope record | No `logger`; `type` is `session_start`, `recording_chunk` or `session_end` | Same events as above, from the Gateway fork's recording sink. Additive; the recipes do not need it. |
-| Anything else | | Dropped as noise. |
+| Anything else | A category-keyed line that is not one of the two above (SSH audit events and errors, `pg.*` lines, any other `category`) | Dropped as noise. |
 
 Every recognized line must also carry a `conn_id` made only of letters, digits, `_`, `.` and `-`
 (at most 128 characters), because it names the `.cast` file. A line with any other
-`conn_id` is dropped.
+`conn_id` is dropped. The Gateway does not issue the `conn_id`: it takes it verbatim from
+the client's `X-Connection-Id` header and does not validate it, so Gatorcast validates it and
+cannot assume it is unique across connections.
 
 Under systemd, the Gateway logs to journald under the identifier `gateway`
 (`SYSLOG_IDENTIFIER=gateway`). Confirm on any host with:
@@ -91,6 +97,66 @@ Under systemd, the Gateway logs to journald under the identifier `gateway`
 ```bash
 journalctl -t gateway -n 1 -o cat
 ```
+
+#### Category-keyed lines (newer Gateway builds)
+
+Newer Gateway builds write audit and session-recording lines with a `category` key and no
+`logger`, `message`, `levelname` or `caller`. Audit lines carry the event name under `event`.
+Both kinds carry a schema `version` of `"1"` (a string; on system lines `version` is still the
+Gateway build), plus `device` and `resource` objects that Gatorcast does not read. System lines,
+including `Authenticated connection`, are unchanged and stay logger-keyed, so one Gateway emits
+both formats.
+
+A recording segment (the last one has `"asciicast_final":true`; there is no `message`):
+
+```json
+{"ts":"…Z","category":"session_recording","version":"1","conn_id":"<id>","user":{"username":"alice@corp"},"ssh":{"channel":{"id":"<uuid>"}},"asciicast":"<v2 chunk>","asciicast_sequence_num":1,"asciicast_final":false}
+```
+
+An HTTP request audit (Kubernetes and web apps; `API request failed` has the same fields
+plus `panic`):
+
+```json
+{"ts":"…Z","category":"audit","event":"API request completed","version":"1","conn_id":"<id>","user":{"username":"alice@corp"},"request_id":"<uuid>","method":"GET","url":"/api/v1/namespaces/default/pods","request":{"headers":{"Authorization":["REDACTED"],"Kubectl-Command":["kubectl get"]}},"response":{"status_code":200}}
+```
+
+How Gatorcast treats them:
+
+- **The format is decided per line, from its keys.** A line with a `logger` key is always
+  logger-keyed, even if it also has a `category`. A line with no `logger` and a `category` is
+  category-keyed. A line with neither is handled as before.
+- **Same events, same storage.** A category-keyed recording chunk or request audit becomes the
+  same event as its logger-keyed twin, with the same field mapping: identity is `user.username`,
+  the recording stream is `ssh.channel.id`, and requests take their resource type from the
+  connection's start line, not from the line's `resource` object.
+- **End of recording.** `asciicast_final` set to JSON `true` is the final segment and seals the
+  recording at once. If it is missing or not a JSON boolean, the segment is stored but is not
+  final and the recording seals on the idle backstop. `message` is never read on a category-keyed
+  line, so a `message` of `session finished` there means nothing, and `asciicast_final` is never
+  read on a logger-keyed line.
+- **Schema version.** A category-keyed recording or request line must have `version` equal to
+  `"1"`. Any other value is counted as `rejected`, so a future schema change shows up in the
+  intake counts instead of being parsed on the assumption that fields kept their meaning.
+- **Redacted headers.** These Gateways write `REDACTED` for the values of `Authorization`,
+  `Proxy-Authorization`, `Cookie` and `Set-Cookie` on request audits. Gatorcast never read or
+  stored those headers, so the placeholder changes nothing. Other headers, such as `X-Api-Key`,
+  are still logged as sent.
+- **Noise.** Category-keyed audit lines for SSH connection events and errors, PostgreSQL
+  (`pg.*`) lines, and any other event are dropped as `noise` (`noise_by_category.audit`).
+  A `session_recording` line with no string `asciicast` is dropped as noise
+  (`noise_by_category.session_recording`). Any other `category` value, or a non-string one,
+  is dropped as noise and counted as `noise_by_category.other`; the value is never echoed.
+  PostgreSQL audit lines carry SQL and bind parameters in the clear. Gatorcast reads them only
+  to decide to drop them and never stores or logs them.
+- **PostgreSQL connections.** A connection whose `resource_type` is `POSTGRESQL` has no
+  recording or request lines that Gatorcast keeps yet, so it expires to a hidden `empty`
+  connection after `SESSION_MAX_IDLE_SECONDS` and never appears as a failed connection.
+- **Separate outputs.** A Gateway can be configured to write its audit or session logger to a
+  file or stdout instead of stderr. Your shipper only delivers those lines if it reads that
+  output too.
+
+If audit and recording lines stop arriving after a Gateway upgrade, see
+[Every connection shows as failed after a Gateway upgrade](Troubleshooting#every-connection-shows-as-failed-after-a-gateway-upgrade).
 
 ### 1.2 The two front doors
 
@@ -114,8 +180,9 @@ Key behaviors that make the recipes simple:
   line as `{"log":"<original>","stream":"stdout"}` (Docker's and many log
   collectors' default), Gatorcast recovers the inner Gateway line for you, on both the
   line-by-line and the `application/json` paths. Only a top-level string field named
-  `log` on an object with no `logger` is unwrapped; other wrapper shapes (for example
-  `{"message":"…"}`) are dropped. This is what makes the Docker and Kubernetes recipes
+  `log` on an object with neither a `logger` nor a `category` key is unwrapped; other wrapper
+  shapes (for example `{"message":"…"}`) are dropped, and a wrapper that carries its own
+  `category` is left as is and counted as `noise_by_category.other`. This is what makes the Docker and Kubernetes recipes
   nearly config-free.
 - **Syslog TCP is TCP-only and unauthenticated.** Never publish `6514` on a
   public interface. UDP is never accepted (it would truncate multi-KB chunks). The
@@ -149,7 +216,8 @@ never line content:
   "dropped": 2,
   "accepted_by_kind": {"ApiRequest": 1, "RecordingChunk": 2},
   "dropped_by_reason": {"noise": 1, "not_json": 1},
-  "noise_by_logger": {"other": 1}
+  "noise_by_logger": {"other": 1},
+  "noise_by_category": {}
 }
 ```
 
@@ -161,13 +229,18 @@ never line content:
   - `noise`: valid JSON that is not a kind of line Gatorcast keeps (service lines, SSH audit
     events). A line whose `logger` or `message` is not a string is also `noise`.
   - `rejected`: a recognised recording, audit or start line that was malformed (a bad
-    `conn_id` or sequence number). A likely lost recording or request.
+    `conn_id` or sequence number, or a category-keyed line whose `version` is not `"1"`). A
+    likely lost recording or request.
   - `classify_error`: an internal error classifying that one line. The batch is unaffected.
   - `normalize_error`: an internal error reading that one line. The batch is unaffected.
 - `noise_by_logger` splits `noise` (only) by the line's `logger`: `gateway`, `gateway.audit`,
   `system`, `audit`, `session_recording`, `missing` (no string `logger`) or `other`. An unknown
   logger name is never echoed back. `rejected` lines are not split here.
-- The three maps list only non-zero entries. Blank lines are not counted. A bad or missing
+- `noise_by_category` splits the category-keyed share of `noise` by the line's `category`:
+  `audit`, `session_recording` or `other`. The value of an unknown category is never echoed.
+  Such a line has no `logger`, so it is also counted under `missing` in `noise_by_logger`;
+  every noise line is counted once there. The map is always present and is `{}` when empty.
+- The maps list only non-zero entries. Blank lines are not counted. A bad or missing
   token still returns `401`.
 
 The same counts are logged as one `ingest.http` line per batch. A large batch is processed
@@ -177,14 +250,19 @@ comes first, checked as a message arrives) and again when the connection closes.
 that holds one connection open for days is therefore visible in the logs while it runs.
 
 **Reading the counts.** Some noise is normal: an unfiltered Gateway stream includes service
-lines under `gateway` or `system`, and 2.0.0 SSH audit events under `audit`. Two signals are
-not normal:
+lines under `gateway` or `system`, 2.0.0 SSH audit events under `audit`, and SSH audit events
+and PostgreSQL `pg.*` lines from newer Gateways under `noise_by_category.audit`. Three signals
+are not normal:
 
 - `rejected` above `0`: the Gateway sent a line Gatorcast recognised but could not parse, so
   a recording chunk, request or connection start was probably lost. The specific reason is
   logged at debug level only (`classify.drop`).
 - High `noise` under a logger you did not expect (`other` or `missing`, or
   `session_recording` when recordings should be arriving): a Gateway log-format change.
+- `accepted_by_kind` holding only `SessionStart` from a newer Gateway, with no `RecordingChunk`
+  or `ApiRequest` and an empty `noise_by_category`: the shipper is dropping category-keyed lines.
+  `noise_by_category.session_recording` above `0` means recording lines arrived with no string
+  `asciicast`.
 
 A batch where `accepted` is `0` and `dropped` is not has delivered nothing.
 
@@ -247,10 +325,32 @@ not filter yet, expect those extra lines in `/ingest` batches, as `noise` and `n
 response counts (see [The `/ingest` response](Ingestion-Gateway-Logs#the-ingest-response)), and `normalize.drop`
 warnings in Gatorcast's log.
 
-**What a kept line contains.** Kept lines are forwarded byte for byte; nothing is redacted. A
+**gwops and category-keyed lines.** The allowlist above matches lines by their `logger` key.
+A category-keyed line has no `logger`, so a gwops whose filter has not been changed drops every
+category-keyed recording and request audit as `not_allowlisted` and forwards only the
+logger-keyed `Authenticated connection` lines. Against a newer Gateway, Gatorcast then stores no
+recordings or requests, and every SSH and Kubernetes connection expires to a failed-connection
+row. The gwops filter needs a second branch, taken only when the line has no `logger` key, that
+keeps a category-keyed line when:
+
+- `category` is `session_recording` and `asciicast` is a string; or
+- `category` is `audit`, there is no `asciicast` key, and `event` is `API request completed` or
+  `API request failed`.
+
+It must drop every other category-keyed line (SSH audit events and errors, and
+`session_recording` lines with no string `asciicast`), and it must not check `version`, so a
+schema change is counted `rejected` by Gatorcast instead of vanishing in gwops. A gwops build
+that also keeps the PostgreSQL `pg.*` events is harmless to Gatorcast: they are dropped as noise
+until PostgreSQL support lands. Until you run a gwops with this change, watch `accepted` and
+`noise_by_category` as described under [The `/ingest` response](Ingestion-Gateway-Logs#the-ingest-response),
+and check on gwops `/status` `shipper.dropped_lines.not_allowlisted`.
+
+**What a kept line contains.** Kept lines are forwarded byte for byte; gwops redacts nothing. A
 web-app request line therefore holds the client's `Authorization`, `Cookie` and `X-Api-Key`
-values, the response's `Set-Cookie` values and the full URL including any query string. gwops
-keeps these at rest in its spool and sends them to Gatorcast. Gatorcast reads only `User-Agent`
+values, the response's `Set-Cookie` values and the full URL including any query string. (Newer
+Gateway builds replace the values of `Authorization`, `Proxy-Authorization`, `Cookie` and
+`Set-Cookie` with `REDACTED` themselves; `X-Api-Key` and every other header are still logged as
+sent.) gwops keeps these at rest in its spool and sends them to Gatorcast. Gatorcast reads only `User-Agent`
 from web requests (and `Kubectl-*` from Kubernetes ones) and stores none of the rest, but the
 values still cross the wire. **Use TLS between gwops and Gatorcast**: point gwops at an
 `https://` URL on a TLS-terminating reverse proxy in front of Gatorcast (see the TLS note in
