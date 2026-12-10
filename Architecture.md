@@ -42,7 +42,8 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
 │  Per-conn_id assembler (pipeline/assembler.py, file-first) + connection lifecycle        │
 │    • pending → recording on first chunk; pending → api on first audit;                   │
 │        pending → visible error after SESSION_MAX_IDLE_SECONDS with neither;              │
-│        a WEB_APP or POSTGRESQL connection with neither expires hidden (empty)            │
+│        a WEB_APP or POSTGRESQL connection with neither expires hidden (empty);             │
+│        pending → db on the first pg.* line (POSTGRESQL, stored, no UI yet)               │
 │    • each chunk → reassemble (header once, events in seq order) →                        │
 │        write PLAINTEXT .cast to disk + scan live (durable per append)                    │
 │    • seal (sidecar + final scan, encrypt if enabled → complete): on                      │
@@ -88,7 +89,7 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
    | Drop reason | Meaning |
    | --- | --- |
    | `not_json` | The line did not reduce to a JSON object. |
-   | `noise` | Valid JSON that is not a kind of line Gatorcast keeps (service lines, SSH audit events, category-keyed SSH and `pg.*` audit events). A non-string `logger` or `message` lands here too. Noise is also split by `logger` (`noise_by_logger`; a non-string `logger` is `missing`), and the category-keyed share of it by `category` (`noise_by_category`: `audit`, `session_recording` or `other`). |
+   | `noise` | Valid JSON that is not a kind of line Gatorcast keeps (service lines, SSH audit events, category-keyed SSH audit events, and `pg.*` events Gatorcast does not recognise). A non-string `logger` or `message` lands here too. Noise is also split by `logger` (`noise_by_logger`; a non-string `logger` is `missing`), and the category-keyed share of it by `category` (`noise_by_category`: `audit`, `session_recording` or `other`). |
    | `rejected` | A recognised recording, audit or start line (the logger and message, or the category and event, identify a kept type) that was malformed, such as a bad `conn_id` or sequence number, or a category-keyed line whose `version` is not `"1"`. A likely lost recording or request. Not split by logger or category. |
    | `classify_error` | `classify` raised on that line. |
    | `normalize_error` | `normalize` (or the collector unwrap) raised on that line. |
@@ -103,7 +104,8 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
    | No `logger`; `category` `audit`, `version` `"1"`, no `asciicast`, `event` of `API request completed` or `API request failed` | The same `ApiRequest`; the line's `device`, `resource` and `proto` are not read |
    | Start logger (`gateway` or `system`), `Authenticated connection` | `SessionStart` (user, target `resource_address`, normalized `resource_type`, and for `WEB_APP` the validated `gwops` object) |
    | Start logger (`gateway` or `system`), `Connection closed` or `Closed connection` | `SessionEnd` (the stock Gateway logs none) |
-   | Anything else, including 2.0.0 and category-keyed SSH audit events, category-keyed `pg.*` events and Gateway service lines | Dropped (`noise`) |
+   | No `logger`; `category` `audit`, `version` `"1"`, no `asciicast`, `event` one of the ten PostgreSQL events (`pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`) | `DbEvent` (counted as `DbEvent` in `accepted_by_kind`), stored in `db_sessions` and `db_statements`. A malformed line (bad `conn_id` or time, a missing or wrong `resource`, a missing `postgresql` object, SQL over 65,536 characters, and similar) is `rejected`. No UI, search kind or CSV reads these rows yet. |
+   | Anything else, including 2.0.0 and category-keyed SSH audit events, category-keyed `pg.*` events not in that list, logger-keyed `pg_*` lines and Gateway service lines | Dropped (`noise`) |
 
    The preview names (`gateway.audit`, `gateway`) and the Gateway 2.0.0 names (`session_recording`, `audit`, `system`) are both accepted, so a fleet that mixes Gateway versions needs no configuration. A Gatorcast older than 0.6.0 knows only the preview names and drops every 2.0.0 line while still returning success; upgrade Gatorcast before the Gateway.
 
@@ -142,11 +144,12 @@ Two tables track a connection. `connections.state` is the hidden lifecycle. `ses
 
 | `connections.state` | Meaning | Moves to |
 | --- | --- | --- |
-| `pending` | `Authenticated connection` seen. No session row. | `recording` on the first chunk; `api` on the first API audit; `error` when `last_seen_at` is older than `SESSION_MAX_IDLE_SECONDS` (`empty` instead, for a `WEB_APP` or `POSTGRESQL` connection) |
+| `pending` | `Authenticated connection` seen. No session row. | `recording` on the first chunk; `api` on the first API audit; `db` on the first `pg.*` line (`POSTGRESQL` connection); `error` when `last_seen_at` is older than `SESSION_MAX_IDLE_SECONDS` (`empty` instead, for a `WEB_APP` or `POSTGRESQL` connection) |
 | `recording` | A chunk arrived and a `sessions` row exists. `has_api` is also set if audits arrive on the same connection. | Stays |
 | `api` | API audits only (kubectl or web). No session row, ever. Never expired. | `recording` if a chunk arrives later |
 | `error` | Expired while pending. A visible `error` session row was created. | `recording` on a late chunk (the row reverts to `provisional`); `api` on a late API audit (the phantom row is deleted) |
-| `empty` | A `WEB_APP` or `POSTGRESQL` connection expired while pending, with no request and no chunk. Hidden: no session row is created and nothing in the UI shows it. | `api` on a late request (there is no row to delete) |
+| `db` | A `POSTGRESQL` connection delivered at least one `pg.*` line (from `pending`, or from `empty` if the line arrived after expiry). Its `pg.*` lines go to `db_sessions` and `db_statements`, and create no `sessions` row. Never expired. Not shown in the UI yet. | Stays `db`; a later request or chunk does not change the state |
+| `empty` | A `WEB_APP` or `POSTGRESQL` connection expired while pending, with no request, no chunk and no `pg.*` line. Hidden: no session row is created and nothing in the UI shows it. | `api` on a late request (there is no row to delete) |
 
 | `sessions.status` | UI label | Meaning |
 | --- | --- | --- |
@@ -217,7 +220,7 @@ state api  ──►  api_requests rows, api_kind 'web'    state empty (hidden; 
 4. **Fail closed before the start line.** A request that arrives before its start line is stored in the **provisional form**: the Kubernetes path cut and key allowlist (`command=` is never stored) with the remaining values masked as above. When the start line then arrives, and only on its first processing, a non-`KUBERNETES` type converts that connection's earlier rows to `web`: the kubectl headers are cleared, the TLS modes are copied from the connection and the rows' `kube-api` findings are deleted. The URL is not re-derived (the raw URL is not kept), so a converted row keeps the provisional form. A `KUBERNETES` start line leaves the rows as stored. Under gwops the start line always comes first, so this path is for other shippers and for a lost start line.
 5. **First write wins.** `resource_type` and the `gwops` snapshot are written only on the first processing of a connection's start line, meaning no row exists or only the minimal row does. A repeated, redelivered or forged start line can neither change a stored type, fill a missing one or rewrite the snapshot, so it cannot turn a `KUBERNETES` connection into a `WEB_APP` one. At-least-once delivery from gwops replays identical bytes, so the rule changes nothing there.
 6. **Snapshot and TLS columns.** The validated `gwops` values (match, gateway id, app, managed flag, both TLS modes and ports) are stored on the `connections` row. The two modes are copied onto each of the connection's `api_requests` rows so the `scheme` and `upstream` filters need no join. `none`, `ambiguous`, an absent object and a rejected object all leave the modes NULL, which the UI shows as TLS unknown. The values are configured state at authentication, not proof of the negotiated mode.
-7. **Empty connections.** The idle sweep expires a `pending` connection with `resource_type = 'WEB_APP'` or `'POSTGRESQL'` to `empty` instead of `error`, so a browser pre-connect or a refused `CONNECT` tunnel never becomes a visible failed connection. A `POSTGRESQL` connection always expires this way for now, because its `pg.*` audit lines are dropped as noise until PostgreSQL support lands. It logs `assembler.web_pending_hidden` (a count, debug level). SSH and Kubernetes behaviour is unchanged.
+7. **Empty connections.** The idle sweep expires a `pending` connection with `resource_type = 'WEB_APP'` or `'POSTGRESQL'` to `empty` instead of `error`, so a browser pre-connect or a refused `CONNECT` tunnel never becomes a visible failed connection. A `POSTGRESQL` connection expires this way only when it delivered no `pg.*` line; once one arrives, even after the expiry, the connection is in state `db` and is not expired again. It logs `assembler.web_pending_hidden` (a count, debug level). SSH and Kubernetes behaviour is unchanged.
 8. **Detection scope.** `ApiRule.resource_types` defaults to `KUBERNETES`, and the assembler runs the API rules only on the Kubernetes-policy rows above. Web requests produce no findings. Kubectl discovery (`gc_is_discovery`) appears only in kubectl-source SQL, and the web visit grouping passes a predicate that is never true.
 9. **Views.** A web connection is one search row (`web_conns` source), keyed like a kubectl command by `c:<conn_id>` and placed by its first request. A **visit** (one user and one system, split by `KUBECTL_ACTIVITY_GAP_SECONDS` and `KUBECTL_ACTIVITY_MAX_SECONDS`) is computed on page view, as for kubectl activity, and nothing is cached. The visit view reads the request rows between its bounds and the connection snapshots of the connections involved.
 

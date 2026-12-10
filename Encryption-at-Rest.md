@@ -7,7 +7,7 @@ Gatorcast can encrypt the sensitive bulk of the data — the `.cast` recordings 
 | Stolen disk / laptop / leaked backup / volume snapshot | **Yes for sealed recordings** — completed `.cast` content is ciphertext. In-progress recordings are plaintext until they seal (see note below). |
 | Another process reading the live `/data` volume | **Yes for sealed recordings** (ciphertext); **no for in-progress recordings** (plaintext until sealed) and **no for metadata** (the DB is plaintext). |
 | Compromise of the running app process | **No** — the key is in memory so the app can decrypt for replay. Inherent. |
-| Metadata (usernames, system addresses, shell user) | **No** — the metadata database stays plaintext. |
+| Metadata (usernames, system addresses, shell user) and PostgreSQL statements (SQL text, bind parameters) | **No** — the metadata database stays plaintext. |
 
 This is the honest meaning of "at rest" for a service that must decrypt to replay. Encrypting the metadata DB would require SQLCipher, which this project deliberately avoids.
 

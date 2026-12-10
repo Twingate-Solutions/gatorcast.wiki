@@ -41,7 +41,7 @@ Expect `"accepted":2` and `"RecordingChunk":1,"SessionStart":1`. On a Gatorcast 
 The same test with a **category-keyed** recording line (Gatorcast 0.7.0 and later) has no `logger`,
 carries `category`, `version` and `asciicast_final`, and ends the recording with `"asciicast_final":true`
 instead of a `Connection closed` line. The start line stays logger-keyed. The third line is a
-category-keyed PostgreSQL event, which Gatorcast drops as noise on purpose. A heredoc keeps the JSON
+category-keyed SSH audit event, which Gatorcast drops as noise on purpose. A heredoc keeps the JSON
 readable:
 
 ```bash
@@ -51,11 +51,11 @@ curl -sS -X POST "https://gatorcast.internal.example.com:8080/ingest" \
   --data-binary @- <<'EOF'
 {"logger":"system","message":"Authenticated connection","conn_id":"test-003","resource_type":"SSH","resource_address":"demo-host-3","user":{"username":"you@corp"}}
 {"category":"session_recording","version":"1","conn_id":"test-003","user":{"username":"you@corp"},"asciicast":"{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1718700000}\n[0.5,\"o\",\"hello from a category-keyed line\\r\\n\"]","asciicast_sequence_num":1,"asciicast_final":true}
-{"category":"audit","event":"pg.query","version":"1","conn_id":"test-003"}
+{"category":"audit","event":"SSH connection closed","version":"1","conn_id":"test-003"}
 EOF
 ```
 
-Expect this body, with the `pg.query` line counted under `noise_by_category`:
+Expect this body, with the `SSH connection closed` line counted under `noise_by_category`:
 
 ```json
 {"accepted":2,"dropped":1,"accepted_by_kind":{"RecordingChunk":1,"SessionStart":1},"dropped_by_reason":{"noise":1},"noise_by_logger":{"missing":1},"noise_by_category":{"audit":1}}

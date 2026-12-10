@@ -83,8 +83,19 @@ What to expect afterwards:
 - **`/ingest` and `ingest.syslog` report `noise_by_category`.** The `/ingest` response, the `ingest.http` log line and the `ingest.syslog` log line gain a fourth map. It splits the category-keyed share of `noise` by `category` (`audit`, `session_recording`, `other`), is always present and is `{}` when empty. A script that reads the response by key is unaffected; one that compares the whole body must allow the new key. See [The `/ingest` response](Ingestion-Overview#the-ingest-response).
 - **A category-keyed recording ends on `asciicast_final`.** A segment with `asciicast_final` of `true` seals the recording at once, as `session finished` does on logger-keyed lines. If the field is missing or not a JSON boolean, the recording seals on the idle backstop instead.
 - **A schema `version` other than `"1"` is `rejected`.** A category-keyed recording or request line with any other `version` is dropped and counted as `rejected`.
-- **PostgreSQL connections expire hidden.** A connection whose `resource_type` is `POSTGRESQL` that delivers no chunk or request within `SESSION_MAX_IDLE_SECONDS` becomes a hidden `empty` connection, like `WEB_APP`, instead of a visible failed-connection row. PostgreSQL audit lines (`pg.*`) are dropped as noise until PostgreSQL support lands. Failed-connection rows already created for PostgreSQL connections are not changed by the upgrade.
+- **PostgreSQL connections expire hidden (0.7.0).** A connection whose `resource_type` is `POSTGRESQL` that delivers no chunk or request within `SESSION_MAX_IDLE_SECONDS` becomes a hidden `empty` connection, like `WEB_APP`, instead of a visible failed-connection row. Failed-connection rows already created for PostgreSQL connections are not changed by the upgrade. PostgreSQL `pg.*` audit lines were dropped as noise in 0.7.0; later builds store them (see below).
 - **Collector unwrap is narrower.** A `{"log": "..."}` wrapper is unwrapped only when the outer object has neither a `logger` nor a `category` key. A wrapper with its own `category` is not unwrapped and is counted as `noise_by_category.other`.
 - **The Gateway's `REDACTED` header values change nothing.** Newer Gateways write `REDACTED` for the values of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`. Gatorcast never read or stored those headers.
 
 If every connection shows as failed after a Gateway upgrade, see [Every connection shows as failed after a Gateway upgrade](Troubleshooting#every-connection-shows-as-failed-after-a-gateway-upgrade).
+
+## After 0.7.0: PostgreSQL audit storage (unreleased)
+
+Gatorcast builds after 0.7.0 ingest the ten category-keyed `pg.*` audit events (`pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`) instead of dropping them. There is no UI, search kind or CSV for them yet.
+
+- **Two new tables, `db_sessions` and `db_statements`, are created automatically on first start.** There is no manual step.
+- **Database text is stored raw.** SQL, bind parameters, function arguments, statement and portal names, role and database are stored unmasked in the plaintext SQLite database and never logged. See [Security Model](Security-Model).
+- **A `POSTGRESQL` connection with `pg.*` lines is in connection state `db`.** One with none still expires hidden (`empty`).
+- **`pg.*` lines count as `DbEvent` in `accepted_by_kind`.** A malformed one (bad resource, missing `postgresql` object, SQL over 65,536 characters) counts `rejected`. An unknown `pg.*` event is still `noise_by_category.audit`.
+- **Retention purges the new rows** on the same `RETENTION_DAYS` cutoff, by the time Gatorcast stored them. See [Retention](Retention).
+- **Shipper filters.** A shipper that selects lines by `logger`, or a gwops filter limited to the two kept audit shapes, does not forward these lines, so nothing is stored for them. See [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object).

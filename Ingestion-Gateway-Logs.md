@@ -79,11 +79,12 @@ What Gatorcast does with each line, as decided by `classify`:
 | Line | Match | Result |
 | --- | --- | --- |
 | Recording chunk | Logger-keyed: `logger` is `gateway.audit` or `session_recording` **and** `asciicast` is a non-null string, with an integer `asciicast_sequence_num`. Category-keyed: no `logger`, `category` is `session_recording`, `version` is `"1"`, `asciicast` is a string, with an integer `asciicast_sequence_num`. | Chunk for that `conn_id`. A `message` of `session finished` (logger-keyed) or `asciicast_final` of `true` (category-keyed) also seals the recording. A chunk with a missing or non-integer sequence number is dropped. |
-| Start line | `logger` is `gateway` or `system`, `message` is `Authenticated connection` (logger-keyed in every Gateway generation) | Hidden pending connection, with the normalized `resource_type` (and, for `WEB_APP`, the optional `gwops` object). Needs a recording chunk (becomes a session) or an API audit line (becomes kubectl or web activity) within `SESSION_MAX_IDLE_SECONDS`, or it becomes a visible `error` session. A `WEB_APP` or `POSTGRESQL` connection with neither expires hidden instead and never becomes an `error` session. |
+| Start line | `logger` is `gateway` or `system`, `message` is `Authenticated connection` (logger-keyed in every Gateway generation) | Hidden pending connection, with the normalized `resource_type` (and, for `WEB_APP`, the optional `gwops` object). Needs a recording chunk (becomes a session) or an API audit line (becomes kubectl or web activity) within `SESSION_MAX_IDLE_SECONDS`, or it becomes a visible `error` session. A `WEB_APP` or `POSTGRESQL` connection with neither expires hidden instead and never becomes an `error` session. A `POSTGRESQL` connection that delivers a `pg.*` line (next row) moves to connection state `db` instead and is not expired. |
 | API audit line | Logger-keyed: `logger` is `gateway.audit` or `audit`, no `asciicast`, `message` is `API request completed` or `API request failed`. Category-keyed: no `logger`, `category` is `audit`, `version` is `"1"`, no `asciicast`, `event` is `API request completed` or `API request failed`. | Allowlisted metadata, deduplicated by `request_id`: kubectl activity or web activity, chosen from the connection's `resource_type`. |
 | Close line | `logger` is `gateway` or `system`, `message` is `Connection closed` or `Closed connection` | Seals the recording. A defensive fallback; the stock Gateway does not log a close event. |
 | Envelope record | No `logger`; `type` is `session_start`, `recording_chunk` or `session_end` | Same events as above, from the Gateway fork's recording sink. Additive; the recipes do not need it. |
-| Anything else | A category-keyed line that is not one of the two above (SSH audit events and errors, `pg.*` lines, any other `category`) | Dropped as noise. |
+| PostgreSQL audit line | Category-keyed: no `logger`, `category` is `audit`, `version` is `"1"`, no `asciicast`, `event` is one of `pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`, with a `resource` of type `POSTGRESQL` and (except a failed `pg.connect`) a `postgresql` object. | Counted `DbEvent` in `accepted_by_kind` and stored in the `db_sessions` and `db_statements` tables. See **PostgreSQL storage and handling** in the notes below. No UI, search kind or CSV shows these rows yet. A line that matches but is malformed (bad `resource`, missing `postgresql` object, SQL over 65,536 characters, and similar) is counted `rejected`. |
+| Anything else | A category-keyed line that is not one of the three above (SSH audit events and errors, a `pg.*` event not listed, any other `category`), and every logger-keyed `pg_*` line | Dropped as noise. |
 
 Every recognized line must also carry a `conn_id` made only of letters, digits, `_`, `.` and `-`
 (at most 128 characters), because it names the `.cast` file. A line with any other
@@ -141,16 +142,24 @@ How Gatorcast treats them:
   `Proxy-Authorization`, `Cookie` and `Set-Cookie` on request audits. Gatorcast never read or
   stored those headers, so the placeholder changes nothing. Other headers, such as `X-Api-Key`,
   are still logged as sent.
-- **Noise.** Category-keyed audit lines for SSH connection events and errors, PostgreSQL
-  (`pg.*`) lines, and any other event are dropped as `noise` (`noise_by_category.audit`).
+- **Noise.** Category-keyed audit lines for SSH connection events and errors, a `pg.*` event
+  not in the list above, and any other event are dropped as `noise` (`noise_by_category.audit`).
+  Logger-keyed `pg_*` lines are noise too.
   A `session_recording` line with no string `asciicast` is dropped as noise
   (`noise_by_category.session_recording`). Any other `category` value, or a non-string one,
   is dropped as noise and counted as `noise_by_category.other`; the value is never echoed.
-  PostgreSQL audit lines carry SQL and bind parameters in the clear. Gatorcast reads them only
-  to decide to drop them and never stores or logs them.
-- **PostgreSQL connections.** A connection whose `resource_type` is `POSTGRESQL` has no
-  recording or request lines that Gatorcast keeps yet, so it expires to a hidden `empty`
-  connection after `SESSION_MAX_IDLE_SECONDS` and never appears as a failed connection.
+- **PostgreSQL storage and handling.** The ten
+  `pg.*` events above are stored. SQL text, bind parameters, function arguments, statement and
+  portal names, the database role and the database name are stored raw (unmasked) in the
+  plaintext SQLite database, by design. They are never written to application logs, and the
+  `aiosqlite` logger is held at INFO or above even when `LOG_LEVEL=debug`. See
+  [Security Model](Security-Model). Retention purges these rows by insert time (see
+  [Retention](Retention)). There is no UI page, search kind or CSV for database sessions in
+  this release; the rows are stored for a later one.
+- **PostgreSQL connections.** A connection whose `resource_type` is `POSTGRESQL` and that
+  delivers at least one `pg.*` line is in connection state `db` and is not expired. One that
+  delivers none (no `pg.*` line, chunk or request) still expires to a hidden `empty` connection
+  after `SESSION_MAX_IDLE_SECONDS` and never appears as a failed connection.
 - **Separate outputs.** A Gateway can be configured to write its audit or session logger to a
   file or stdout instead of stderr. Your shipper only delivers those lines if it reads that
   output too.
@@ -222,7 +231,7 @@ never line content:
 ```
 
 - `accepted`: lines classified into an event and queued. `accepted_by_kind` splits it by event
-  type: `RecordingChunk`, `SessionStart`, `SessionEnd`, `ApiRequest`.
+  type: `RecordingChunk`, `SessionStart`, `SessionEnd`, `ApiRequest`, `DbEvent`.
 - `dropped`: non-blank lines that produced no event. `dropped_by_reason` splits it:
   - `not_json`: not a JSON object (a Go `http: proxy error`, a klog line, a collector wrapper
     with no JSON inside).
@@ -251,7 +260,7 @@ that holds one connection open for days is therefore visible in the logs while i
 
 **Reading the counts.** Some noise is normal: an unfiltered Gateway stream includes service
 lines under `gateway` or `system`, 2.0.0 SSH audit events under `audit`, and SSH audit events
-and PostgreSQL `pg.*` lines from newer Gateways under `noise_by_category.audit`. Three signals
+and unrecognised audit events from newer Gateways under `noise_by_category.audit`. Three signals
 are not normal:
 
 - `rejected` above `0`: the Gateway sent a line Gatorcast recognised but could not parse, so
@@ -337,11 +346,12 @@ keeps a category-keyed line when:
 - `category` is `audit`, there is no `asciicast` key, and `event` is `API request completed` or
   `API request failed`.
 
-It must drop every other category-keyed line (SSH audit events and errors, and
-`session_recording` lines with no string `asciicast`), and it must not check `version`, so a
+Unless you want PostgreSQL audit stored, it must drop every other category-keyed line (SSH audit
+events and errors, and `session_recording` lines with no string `asciicast`), and it must not check `version`, so a
 schema change is counted `rejected` by Gatorcast instead of vanishing in gwops. A gwops build
-that also keeps the PostgreSQL `pg.*` events is harmless to Gatorcast: they are dropped as noise
-until PostgreSQL support lands. Until you run a gwops with this change, watch `accepted` and
+that also keeps the PostgreSQL `pg.*` events delivers them to Gatorcast, which stores them (see
+**PostgreSQL storage and handling** above); a build that does not keep them sends none, and
+Gatorcast then has no database rows to store. Until you run a gwops with this change, watch `accepted` and
 `noise_by_category` as described under [The `/ingest` response](Ingestion-Gateway-Logs#the-ingest-response),
 and check on gwops `/status` `shipper.dropped_lines.not_allowlisted`.
 
