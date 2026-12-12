@@ -1,4 +1,4 @@
-`/search` is one query over every event kind. Five kinds exist, derived when queried and never stored:
+`/search` is one query over every event kind. Six kinds exist, derived when queried and never stored:
 
 | Kind | `type` value | What it is |
 | --- | --- | --- |
@@ -7,8 +7,9 @@
 | Failed connection | `failed` | A `sessions` row with status `error`, no chunks and no `.cast`: a connection that delivered neither chunks nor API audits before the backstop |
 | kubectl command | `kubectl` | A group of API requests sharing a cluster, a user and a command key (`Kubectl-Session`, else the connection) |
 | Web connection | `web` | The web requests of one `WEB_APP` connection (`conn_id`), placed by its first request |
+| Database session | `db` | One PostgreSQL connection (`conn_id`) with its statements, placed by its first line. Failed logins are listed; cancel requests are not |
 
-`type=recordings` ("All sessions") selects the first three, which is every `sessions` row. `type=any` (the default, also for a link that carries only legacy parameters) selects all five. The form labels `type=web` "Web requests".
+`type=recordings` ("All sessions") selects the first three, which is every `sessions` row. `type=any` (the default, also for a link that carries only legacy parameters) selects all six. The form labels `type=web` "Web requests" and `type=db` "Database sessions".
 
 Every filter is an optional query parameter. A blank value is ignored. Filters combine with AND, and a repeated parameter is a `400` (except `rule_ids`). Canonical names:
 
@@ -45,6 +46,8 @@ For recordings, `category`, `severity` and `rule_ids` each test for a matching f
 
 **Web connections** are described in [Web connections in search](Search#web-connections-in-search) below.
 
+**Database sessions** are described in [Database sessions in search](Search#database-sessions-in-search) below.
+
 **Result rows.** Recording rows show the status, duration, shell user, risk and finding badges with jump links, and **Replay**. A failed connection shows **Details ›** (its session page) instead. A kubectl row shows the command label, the primary request, the request count (with the hidden discovery count), the risk badge with finding labels, and any linked recordings. It expands to a request table of its first 200 requests, with a link to the activity view. Under `type=any` a kubectl exec recording appears both as its own row and as the **Replay** link inside its command row.
 
 **Paging.** Paging is keyset-based and forward-only. Each source (recordings; kubectl commands) keeps its own position, and `run_timeline` merges them (see [Search Engine](Search-Engine)). There is no result total and no page number, because a total would need every command grouped. The page shows **Next ›** with an opaque `cursor`, and **First page**. The cursor must match the request's sort and kinds, or the request is a `400`. The page swaps only the results region (HTMX) and pushes the new URL, so every page is shareable. A content hit returns the session and its findings, not the match position.
@@ -57,12 +60,13 @@ For recordings, `category`, `severity` and `rule_ids` each test for a matching f
 | Recording sidecars read | `SEARCH_REGEX_MAX_CANDIDATES` (2,000) per page | A content search that matches rarely. The page says "Scanned 2,000 recordings without filling the page." |
 | Flagged commands considered | 5,000 per query | The page says "More than 5,000 flagged kubectl commands match. Narrow by system, user, or time." Commands beyond the cap are not listed. |
 | Requests listed per command or web connection | 200 | The expanded row says it is showing the first 200; counts and severity still cover every request. |
+| Database sessions examined by a text search | 2,000 per page, and 20,000 statement rows | A `text` search over database sessions that matches rarely. The page says "Scanned 2,000 database sessions without filling the page." (or, with other kinds, names them in a combined notice). |
 
 When a budget stops a page, the page can be short or empty and **Continue scanning ›** replaces **Next ›**. Continuing resumes after the stretch already examined, without skipping or repeating results. A text search that matches rarely can need several clicks; that is the cost of having no full-text index.
 
-**CSV export.** `/search/export.csv` follows the page: the same filters and kinds, one row per recording, kubectl command or web connection, mixed in page order. It ignores `cursor` and `page_size`, returns up to 10,000 rows in one file named `gatorcast-search.csv`, and stops at the first page a budget cut short. Sidecar reads for the whole export are capped at `SEARCH_REGEX_MAX_CANDIDATES`. When the export stops early (the row cap, a scan budget, the sidecar limit, or more flagged commands than the cap), the response carries `X-Gatorcast-Truncated: true`; the log line `search.export_truncated` carries counters only.
+**CSV export.** `/search/export.csv` follows the page: the same filters and kinds, one row per recording, kubectl command, web connection or database session, mixed in page order. It ignores `cursor` and `page_size`, returns up to 10,000 rows in one file named `gatorcast-search.csv`, and stops at the first page a budget cut short. Sidecar reads for the whole export are capped at `SEARCH_REGEX_MAX_CANDIDATES`. When the export stops early (the row cap, a scan budget, the sidecar limit, or more flagged commands than the cap), the response carries `X-Gatorcast-Truncated: true`; the log line `search.export_truncated` carries counters only.
 
-There are 22 columns. The first 15 keep their names, order and values from 0.4.0. The first ten:
+There are 26 columns. The first 15 keep their names, order and values from 0.4.0. The first ten:
 
 | # | Column | Recording | kubectl command |
 | --- | --- | --- | --- |
@@ -96,7 +100,9 @@ Column 11 (`kind`) is `web` for a web connection. Its `command` is empty, `metho
 
 Columns 17 and 18 carry the `configured_` prefix because a CSV has no tooltips: they are configured state reported by gwops, not proof of the negotiated mode, and they use the same vocabulary as the `scheme` and `upstream` filters. `unknown` covers a connection with no `gwops` object, a rejected object, `match: none` and `match: ambiguous`; a rejected object exports exactly like an absent one. Columns 20 to 22 are display detail, empty for non-web rows.
 
-The export never contains recorded text, a header value outside the allowlist, or a query value in the clear. **It does contain the primary request's path unmasked for web rows**, so a token embedded in a web path appears in the CSV (an accepted risk; see [Web Apps](Web-Apps#accepted-risks-and-limits)). **Formula guard:** any text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return is written with a leading `'`, in every column, so a masked value that starts with `-`, a free-text `gwops_app`, and a `gwops_gateway_id` that starts with `+` or `-` cannot become a spreadsheet formula.
+Columns 23 to 26 were added in 0.8.0 and are empty for every kind except `db`: `db_database` (the database name), `db_role` (the database role), `db_connect_error` (the login failure reason, from a fixed vocabulary) and `db_error_count` (statements that ended in an error; a capped count reads `N+`). A `db` row has `kind` `db`, `resource_type` `POSTGRESQL`, `request_count` equal to the statement count, and `status` one of `ended`, `ended_relay_error`, `open`, `no_disconnect` or `login_failed`. `ended_at` is the recorded disconnect, and is empty when there is none. `command`, `method`, `path` and `query` are empty and `finding_count` is `0`. **No SQL text, parameter, argument or statement or portal name appears in any column.** See [PostgreSQL](PostgreSQL#csv).
+
+The export never contains recorded text or database SQL, a header value outside the allowlist, or a query value in the clear. **It does contain the primary request's path unmasked for web rows**, so a token embedded in a web path appears in the CSV (an accepted risk; see [Web Apps](Web-Apps#accepted-risks-and-limits)). **Formula guard:** any text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return is written with a leading `'`, in every column, so a masked value that starts with `-`, a free-text `gwops_app`, and a `gwops_gateway_id` that starts with `+` or `-` cannot become a spreadsheet formula.
 
 ## Web connections in search
 
@@ -160,3 +166,22 @@ Limits:
 > `.cast` files, are encrypted under the same master key when encryption is on,
 > and are deleted by retention alongside the recording — treat them at the same
 > trust level as the recordings.
+
+## Database sessions in search
+
+`type=db` lists one row per database session (one PostgreSQL `conn_id`), newest first, with the same keyset paging as every other kind. A row shows the **PostgreSQL** kind pill, a status (**Open**, **Ended**, **Ended (relay error)**, **No disconnect recorded** or **Login failed**), the time, system and user, the database and role, the statement and error counts, the approximate duration, a one-line SQL preview (about 120 characters, whitespace collapsed, cut with a marker) and **Open ›** to `/db-sessions/{conn_id}`. A preview never contains a parameter value. Statement counts count executed units, not prepared statements, and read `N+` when capped at 100,000. See [PostgreSQL](PostgreSQL) for what the pages show and how stored text is rendered.
+
+How each filter treats database sessions:
+
+| Parameter | Database sessions |
+| --- | --- |
+| `type` | `db`, or `any` (which includes it). |
+| `system`, `user`, `window`, `from`, `to` | Exact system, username or user id, and bounds on the session's first line. |
+| `text` (`q` with `mode=text`) | Case-insensitive substring (ASCII folding) over the stored SQL and the parameter text of the session's statements. Bounded: the first 1,000 statements of each session and the first 4,096 characters of each field; at most 20,000 statement rows and 2,000 sessions per page. The page shows a notice that says so. A value that contains `"`, `\` or a control character matches only in its JSON-escaped form in the parameter text. |
+| `mode=regex`, `status`, `min_duration`, `max_duration`, `sort=duration`, `scheme`, `upstream`, `cmd` | **Exclude the kind**, with a notice. |
+| `sort` | `newest` (default) or `risk`. No database session has findings, so `risk` behaves as `newest`. |
+| `severity`, `max_severity`, `category`, `rule_ids`, `has_findings=true` | Match nothing, with the notice "Database sessions are not evaluated by detection rules." |
+| `has_findings=false` | Matches every database session. |
+| `discovery` | Ignored. |
+
+The search form notes that only system, user, time and text apply to database sessions.

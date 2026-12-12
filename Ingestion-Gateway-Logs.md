@@ -83,7 +83,7 @@ What Gatorcast does with each line, as decided by `classify`:
 | API audit line | Logger-keyed: `logger` is `gateway.audit` or `audit`, no `asciicast`, `message` is `API request completed` or `API request failed`. Category-keyed: no `logger`, `category` is `audit`, `version` is `"1"`, no `asciicast`, `event` is `API request completed` or `API request failed`. | Allowlisted metadata, deduplicated by `request_id`: kubectl activity or web activity, chosen from the connection's `resource_type`. |
 | Close line | `logger` is `gateway` or `system`, `message` is `Connection closed` or `Closed connection` | Seals the recording. A defensive fallback; the stock Gateway does not log a close event. |
 | Envelope record | No `logger`; `type` is `session_start`, `recording_chunk` or `session_end` | Same events as above, from the Gateway fork's recording sink. Additive; the recipes do not need it. |
-| PostgreSQL audit line | Category-keyed: no `logger`, `category` is `audit`, `version` is `"1"`, no `asciicast`, `event` is one of `pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`, with a `resource` of type `POSTGRESQL` and (except a failed `pg.connect`) a `postgresql` object. | Counted `DbEvent` in `accepted_by_kind` and stored in the `db_sessions` and `db_statements` tables. See **PostgreSQL storage and handling** in the notes below. No UI, search kind or CSV shows these rows yet. A line that matches but is malformed (bad `resource`, missing `postgresql` object, SQL over 65,536 characters, and similar) is counted `rejected`. |
+| PostgreSQL audit line | Category-keyed: no `logger`, `category` is `audit`, `version` is `"1"`, no `asciicast`, `event` is one of `pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`, with a `resource` of type `POSTGRESQL` and (except a failed `pg.connect`) a `postgresql` object. | Counted `DbEvent` in `accepted_by_kind` and stored in the `db_sessions` and `db_statements` tables. See **PostgreSQL storage and handling** in the notes below and the [PostgreSQL](PostgreSQL) page. A line that matches but is malformed (bad `resource`, missing `postgresql` object, SQL over 65,536 characters, and similar) is counted `rejected`. |
 | Anything else | A category-keyed line that is not one of the three above (SSH audit events and errors, a `pg.*` event not listed, any other `category`), and every logger-keyed `pg_*` line | Dropped as noise. |
 
 Every recognized line must also carry a `conn_id` made only of letters, digits, `_`, `.` and `-`
@@ -154,8 +154,10 @@ How Gatorcast treats them:
   plaintext SQLite database, by design. They are never written to application logs, and the
   `aiosqlite` logger is held at INFO or above even when `LOG_LEVEL=debug`. See
   [Security Model](Security-Model). Retention purges these rows by insert time (see
-  [Retention](Retention)). There is no UI page, search kind or CSV for database sessions in
-  this release; the rows are stored for a later one.
+  [Retention](Retention)). They are shown as database sessions and statements in the UI, the
+  `db` search kind and four CSV columns; see [PostgreSQL](PostgreSQL). The `pg.*` events come
+  from Gateway builds from #725 onward, which no release contains yet; the shapes Gatorcast
+  reads are from the Gateway's source, not a live capture.
 - **PostgreSQL connections.** A connection whose `resource_type` is `POSTGRESQL` and that
   delivers at least one `pg.*` line is in connection state `db` and is not expired. One that
   delivers none (no `pg.*` line, chunk or request) still expires to a hidden `empty` connection

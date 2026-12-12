@@ -10,7 +10,7 @@ The `gatorcast-data` named volume (SQLite database + `.cast` files) persists acr
 To pin to a specific version, change the image tag in `docker-compose.yml`:
 
 ```yaml
-image: ghcr.io/twingate-solutions/gatorcast:v0.7.0
+image: ghcr.io/twingate-solutions/gatorcast:v0.8.0
 ```
 
 ## Upgrading to the kubectl activity release
@@ -88,14 +88,21 @@ What to expect afterwards:
 - **The Gateway's `REDACTED` header values change nothing.** Newer Gateways write `REDACTED` for the values of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`. Gatorcast never read or stored those headers.
 
 If every connection shows as failed after a Gateway upgrade, see [Every connection shows as failed after a Gateway upgrade](Troubleshooting#every-connection-shows-as-failed-after-a-gateway-upgrade).
+## Upgrading to 0.8.0 (PostgreSQL audit support)
 
-## After 0.7.0: PostgreSQL audit storage (unreleased)
+There is no manual step and no new setting. **Back up the `/data` volume first**, as for any upgrade. On first start the schema migrates automatically: the `db_sessions` and `db_statements` tables, the `connections.db_dropped_lines` column and the new indexes (31 in total) are created. There is no down-migration: to roll back, restore your backup.
 
-Gatorcast builds after 0.7.0 ingest the ten category-keyed `pg.*` audit events (`pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`) instead of dropping them. There is no UI, search kind or CSV for them yet.
+Gatorcast 0.8.0 ingests the ten category-keyed `pg.*` audit events (`pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`) and shows them as database sessions. See [PostgreSQL](PostgreSQL). Those events come from Gateway builds from #725 onward, which no release contains yet, so a 0.8.0 upgrade changes nothing visible until such a Gateway sends them.
 
-- **Two new tables, `db_sessions` and `db_statements`, are created automatically on first start.** There is no manual step.
-- **Database text is stored raw.** SQL, bind parameters, function arguments, statement and portal names, role and database are stored unmasked in the plaintext SQLite database and never logged. See [Security Model](Security-Model).
-- **A `POSTGRESQL` connection with `pg.*` lines is in connection state `db`.** One with none still expires hidden (`empty`).
-- **`pg.*` lines count as `DbEvent` in `accepted_by_kind`.** A malformed one (bad resource, missing `postgresql` object, SQL over 65,536 characters) counts `rejected`. An unknown `pg.*` event is still `noise_by_category.audit`.
-- **Retention purges the new rows** on the same `RETENTION_DAYS` cutoff, by the time Gatorcast stored them. See [Retention](Retention).
-- **Shipper filters.** A shipper that selects lines by `logger`, or a gwops filter limited to the two kept audit shapes, does not forward these lines, so nothing is stored for them. See [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object).
+What to expect afterwards:
+
+- **Database text is stored raw and shown in the UI.** SQL, bind parameters, function arguments, statement and portal names, role and database are stored unmasked in the plaintext SQLite database and shown to every authenticated UI user. They can contain passwords and personal data. Encryption at rest does not cover them. Before you send PostgreSQL audit lines to Gatorcast, check who can reach the UI and the `/data` volume, and set `RETENTION_DAYS`. See [Security Model](Security-Model).
+- **A shipper must forward the lines.** A shipper or gwops filter that selects lines by `logger`, or only the recording and request audit shapes, does not forward `pg.*` lines, so nothing is stored for them. gwops must forward category-keyed lines (see [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object)). Shippers that forward the whole Gateway stream need no change.
+- **A new search kind, pages and badges.** `type=db` ("Database sessions") is part of `type=any`; systems with database sessions show a **PostgreSQL** badge and an `N db ›` link; the dashboard has a **Database sessions** tile. See [UI Tour](UI-Tour), [Search](Search#database-sessions-in-search) and [Dashboard and Systems](Dashboard-and-Systems).
+- **The CSV has 26 columns.** The first 22 are unchanged. A script that reads the export by position keeps working; one that reads by header sees four new columns on the right (`db_database`, `db_role`, `db_connect_error`, `db_error_count`), empty for every kind but `db`. No SQL or parameter is ever written to the CSV.
+- **A 0.7.0 search cursor returns `400`.** A `cursor` from a `type=any` search made before the upgrade does not know the `db` kind. Re-run the search.
+- **The systems list column "Requests" is now "Activity".** It holds one link per kind present (kubectl, web, database).
+- **The HTTP access log is off.** The uvicorn access log carries the request line, which includes search terms, so Gatorcast no longer writes it. If you relied on it, use the reverse proxy's log. Gatorcast's own structured logs are unchanged.
+- **`aiosqlite` is held at INFO or above,** even with `LOG_LEVEL=debug`, so debug logging cannot print bound SQL parameters.
+- **`pg.*` lines count as `DbEvent` in `accepted_by_kind`.** A malformed one (bad resource, missing `postgresql` object, SQL over 65,536 characters) counts `rejected`. An unknown `pg.*` event is still `noise_by_category.audit`. A `POSTGRESQL` connection that delivers no `pg.*` line still expires hidden (`empty`).
+- **Retention purges the new rows** on the same `RETENTION_DAYS` cutoff, by the time Gatorcast stored them, and logs `retention.db_rows_kept_forever` at startup when `RETENTION_DAYS` is `0` and database rows exist. See [Retention](Retention).

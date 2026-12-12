@@ -4,7 +4,7 @@
 
 Gatorcast is a self-hosted, single-container service for **Twingate Identity Firewall Gateway session recordings**. The Gateway records interactive privileged sessions (`kubectl exec`, SSH shells) as asciicast v2 fragments in its JSON logs. Gatorcast receives those log lines by push (HTTP POST or syslog TCP), reassembles each session, stores it, and serves a web UI to browse **systems → sessions → replay** in a locally vendored asciinema player. All recordings stay on your infrastructure.
 
-It also stores the Gateway's per-request Kubernetes API audit lines as allowlisted **kubectl activity**, and web-app requests as **web activity** with the app's configured TLS posture. Built-in rules flag dangerous commands and on-screen secrets live, and one search covers every event kind.
+It also stores the Gateway's per-request Kubernetes API audit lines as allowlisted **kubectl activity**, web-app requests as **web activity** with the app's configured TLS posture, and PostgreSQL audit lines as **database sessions** with their statements. Built-in rules flag dangerous commands and on-screen secrets live in recordings, and one search covers every event kind.
 
 The [README](https://github.com/Twingate-Solutions/gatorcast#readme) has the quick start. This wiki holds everything else.
 
@@ -32,6 +32,7 @@ The [README](https://github.com/Twingate-Solutions/gatorcast#readme) has the qui
 - [Detection Rules](Detection-Rules): the built-in rule set and findings model
 - [kubectl Activity](kubectl-Activity)
 - [Web Apps](Web-Apps)
+- [PostgreSQL](PostgreSQL): database sessions and statements, what is stored raw, the UI pages, search and CSV, and the limits
 
 ## Operations and security
 

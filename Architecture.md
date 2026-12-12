@@ -43,7 +43,7 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
 │    • pending → recording on first chunk; pending → api on first audit;                   │
 │        pending → visible error after SESSION_MAX_IDLE_SECONDS with neither;              │
 │        a WEB_APP or POSTGRESQL connection with neither expires hidden (empty);             │
-│        pending → db on the first pg.* line (POSTGRESQL, stored, no UI yet)               │
+│        pending → db on the first pg.* line (POSTGRESQL; db_sessions, db_statements)     │
 │    • each chunk → reassemble (header once, events in seq order) →                        │
 │        write PLAINTEXT .cast to disk + scan live (durable per append)                    │
 │    • seal (sidecar + final scan, encrypt if enabled → complete): on                      │
@@ -64,6 +64,8 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
 │    /systems → /systems/{addr} → /sessions/{id} → /sessions/{id}/cast                     │
 │                              └→ /systems/{addr}/activity (kubectl, no player)            │
 │                              └→ /systems/{addr}/web (web visit, no player)               │
+│                              └→ /systems/{addr}/db (database activity, no player)        │
+│                              └→ /db-sessions/{id} → /db-sessions/{id}/statements/{n}     │
 │    (activity grouping computed per page view by pipeline/activity.py)                    │
 └──────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -114,7 +116,7 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
    `conn_id` names the `.cast` file, so it must `fullmatch` `[A-Za-z0-9_.-]{1,128}`; anything else is dropped here and counted as `rejected`. It is client-supplied: the Gateway takes it from the client's `X-Connection-Id` header without validating it, so Gatorcast does not assume it is unique across connections. Lone surrogate code points in any free-text string are replaced with U+FFFD, since SQLite and the `.cast` files cannot encode them.
 4. **Queue.** Events go onto one in-memory, unbounded `asyncio.Queue`; one consumer task hands each to the assembler. An exception in the consumer is logged by type only and never stops it. Events still queued when the process dies are lost.
 5. **Assemble** (`pipeline/assembler.py`). The assembler demuxes by `conn_id` under one lock, so every state transition is serialized with chunk handling. See the lifecycle below.
-6. **Store.** Metadata goes to SQLite through `SessionRepository`, `ActivityStore` and `SearchStore`; the UI reads it back through those and the `store/timeline.py` query engine. Recording bytes go to the volume through `CastStore`. Recording content is never written to SQLite or to application logs.
+6. **Store.** Metadata goes to SQLite through `SessionRepository`, `ActivityStore`, `DbStore` (PostgreSQL) and `SearchStore`; the UI reads it back through those and the `store/timeline.py` query engine. Recording bytes go to the volume through `CastStore`. Recording content is never written to SQLite or to application logs.
 
 ## Session lifecycle: provisional → complete (file-first)
 
@@ -148,7 +150,7 @@ Two tables track a connection. `connections.state` is the hidden lifecycle. `ses
 | `recording` | A chunk arrived and a `sessions` row exists. `has_api` is also set if audits arrive on the same connection. | Stays |
 | `api` | API audits only (kubectl or web). No session row, ever. Never expired. | `recording` if a chunk arrives later |
 | `error` | Expired while pending. A visible `error` session row was created. | `recording` on a late chunk (the row reverts to `provisional`); `api` on a late API audit (the phantom row is deleted) |
-| `db` | A `POSTGRESQL` connection delivered at least one `pg.*` line (from `pending`, or from `empty` if the line arrived after expiry). Its `pg.*` lines go to `db_sessions` and `db_statements`, and create no `sessions` row. Never expired. Not shown in the UI yet. | Stays `db`; a later request or chunk does not change the state |
+| `db` | A `POSTGRESQL` connection delivered at least one `pg.*` line (from `pending`, or from `empty` if the line arrived after expiry). Its `pg.*` lines go to `db_sessions` and `db_statements`, and create no `sessions` row. Never expired. Shown as a database session in the UI. | Stays `db`; a later request or chunk does not change the state |
 | `empty` | A `WEB_APP` or `POSTGRESQL` connection expired while pending, with no request, no chunk and no `pg.*` line. Hidden: no session row is created and nothing in the UI shows it. | `api` on a late request (there is no row to delete) |
 
 | `sessions.status` | UI label | Meaning |
@@ -223,6 +225,18 @@ state api  ──►  api_requests rows, api_kind 'web'    state empty (hidden; 
 7. **Empty connections.** The idle sweep expires a `pending` connection with `resource_type = 'WEB_APP'` or `'POSTGRESQL'` to `empty` instead of `error`, so a browser pre-connect or a refused `CONNECT` tunnel never becomes a visible failed connection. A `POSTGRESQL` connection expires this way only when it delivered no `pg.*` line; once one arrives, even after the expiry, the connection is in state `db` and is not expired again. It logs `assembler.web_pending_hidden` (a count, debug level). SSH and Kubernetes behaviour is unchanged.
 8. **Detection scope.** `ApiRule.resource_types` defaults to `KUBERNETES`, and the assembler runs the API rules only on the Kubernetes-policy rows above. Web requests produce no findings. Kubectl discovery (`gc_is_discovery`) appears only in kubectl-source SQL, and the web visit grouping passes a predicate that is never true.
 9. **Views.** A web connection is one search row (`web_conns` source), keyed like a kubectl command by `c:<conn_id>` and placed by its first request. A **visit** (one user and one system, split by `KUBECTL_ACTIVITY_GAP_SECONDS` and `KUBECTL_ACTIVITY_MAX_SECONDS`) is computed on page view, as for kubectl activity, and nothing is cached. The visit view reads the request rows between its bounds and the connection snapshots of the connections involved.
+
+## PostgreSQL flow
+
+PostgreSQL audit lines are category-keyed `pg.*` events (Gateway #725 and later). See [PostgreSQL](PostgreSQL) for what the pages show.
+
+1. **Classify.** `classify` validates a `pg.*` line strictly: `resource.type` must be `POSTGRESQL`, `postgresql.process_id` a uint32, and SQL, names and parameters within the Gateway's 64 KiB caps. It builds a `DbEvent` whose secret-grade fields are excluded from `repr`. A line that fails a check is counted `rejected`; an unknown `pg.*` event is noise.
+2. **Assemble.** `Assembler._on_db` first checks the connection and the session. A line on a connection whose start line typed it other than `POSTGRESQL`, or one that contradicts the session's pinned `resource.id`, `process_id`, user id or kind, is dropped, counted in `connections.db_dropped_lines`, and logged as a warning with the `conn_id` and a field name only. Otherwise it upserts the `db_sessions` row (first write wins) and moves a `pending` or `empty` connection, or one with no row, to state `db`.
+3. **Correlate.** Statements are stored as they arrive (`simple`, `prepare`, `execute`, `function`). The Gateway's `pg.result` and `pg.ready` lines carry no statement reference, so `pipeline/dbstate.py` matches results to statements by order, using in-memory, bounded state: statement and portal maps and a queue of statements awaiting a result. The state is lost at restart (the prepare lookup then falls back to the database). A lost result line can misattribute later outcomes in the same session.
+4. **View.** Session status (Open, Ended, No disconnect recorded) and database activity (one user on one system, split by `KUBECTL_ACTIVITY_GAP_SECONDS` and `KUBECTL_ACTIVITY_MAX_SECONDS`) are computed when a page is viewed; nothing is cached. A `pg.cancel` is stored on its own connection and joined to its target session at view time by `resource.id`, `process_id` and time, never by user.
+5. **Purge.** Retention deletes `db_statements`, then `db_sessions`, then connections, by the time Gatorcast stored each row.
+
+No detection rule reads database sessions.
 
 ## Background Jobs
 

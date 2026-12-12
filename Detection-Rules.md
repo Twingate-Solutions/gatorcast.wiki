@@ -129,7 +129,7 @@ highest among them. Search filters `severity`, `max_severity`, `has_findings`,
 
 ### Detection scope
 
-Detection applies to **recordings and Kubernetes requests only**.
+Detection applies to **recordings and Kubernetes requests only**. Web requests and PostgreSQL database sessions are not evaluated: database sessions have no findings, finding filters match no database row, and the page says "Database sessions are not evaluated by detection rules."
 
 - **The six `kube-api` rules run on Kubernetes requests only.** Each API rule carries the resource types it applies to (`ApiRule.resource_types`, default `KUBERNETES`). The assembler runs the rules on a request stored under the Kubernetes policy: a connection whose type is `KUBERNETES`, a connection whose start line was processed without a type, or a request that arrived before its start line. A `DELETE` or a `…/secrets` path on a web app produces no finding.
 - **Web requests produce no findings.** No built-in rule evaluates them, so web rows carry no findings, no severity and no finding count, and nothing from them reaches `api_findings`. A request that arrived before its start line is checked as a Kubernetes request; if its start line then says `WEB_APP`, the request becomes a web request and its `kube-api` findings are deleted.
