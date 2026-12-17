@@ -17,7 +17,7 @@ Every filter is an optional query parameter. A blank value is ignored. Filters c
 | --- | --- | --- |
 | `type` | Chooses the kinds (above). | |
 | `system` | Exact `resource_address`; `_unknown` is the no-system bucket. | Same. |
-| `user` | `username` equals the value, or the connection's `user_id` does. | `username` or `user_id` equals the value. |
+| `user` | `username` equals the value, or the connection's `user_id` does. (The connection's user is the one on its start line. The newest Gateway builds' start line names none, so from 0.9.0, not yet released, it is the first user the connection's recording, request or `pg.*` lines name; before that, a user id search misses those recordings.) | `username` or `user_id` equals the value. |
 | `window` | `7`, `30`, `90` or `all`: days back from now. Do not combine with `from` or `to`. | Same. |
 | `from`, `to` | Inclusive ISO 8601 bounds on the recording start (`started_at`, else first-seen time). A naive time is UTC. `from` later than `to` is a `400`. | Inclusive bounds on the command's **first** request. A command that starts inside the window shows all its requests, even those after `to`. |
 | `status` | `complete`, `provisional` or `error`. | **Excludes the kind** (web connections too). |

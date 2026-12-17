@@ -32,11 +32,13 @@ A line is a PostgreSQL audit line when all of these hold:
 - `postgresql` is an object with a `process_id` (a uint32). A failed `pg.connect` has no `postgresql` object.
 - SQL, names, parameters and arguments are within the Gateway's caps (65,536 characters each; 65,536 characters of parameter values combined).
 
-A line that matches the format but breaks one of these is counted `rejected`; the reason is logged at debug level only (`classify.drop`). An unknown `pg.*` event and every logger-keyed `pg_*` line is noise. The connection's `Authenticated connection` start line is still logger-keyed and types the connection `POSTGRESQL`.
+A line that matches the format but breaks one of these is counted `rejected`; the reason is logged at debug level only (`classify.drop`). An unknown `pg.*` event and every logger-keyed `pg_*` line is noise. The connection's `Authenticated connection` start line is still logger-keyed and types the connection `POSTGRESQL`. It takes the type from `resource_type`, or, on the newest Gateway builds (Gatorcast 0.9.0, not yet released), from a nested `resource` object. That start line names no user on those builds, so from 0.9.0 the connection's user is taken from the first line that carries one, including a `pg.*` line.
 
 The `pg.*` events come from Gateway builds from #725 onward. No Gateway release contains them yet, so the line shapes Gatorcast reads come from the Gateway's source, not from a live capture.
 
-**The shipper must forward the lines.** A shipper or gwops filter that keeps lines by `logger`, or only the recording and request audit shapes, drops them, and Gatorcast stores nothing. See [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object). A `POSTGRESQL` connection that delivers no `pg.*` line, chunk or request within `SESSION_MAX_IDLE_SECONDS` expires hidden (`empty`) and never shows as a failed connection.
+**The shipper must forward the lines.** A shipper or gwops filter that keeps lines by `logger`, or only the recording and request audit shapes, drops them, and Gatorcast stores nothing. With gwops, PostgreSQL audit needs `recording.wire_format: gateway` and `recording.ship_postgres: true` (both seed-only; the receiver URL must be `https://`). `legacy` mode never sends it. See [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object).
+
+**HTTP audit from the same Gateway needs Gatorcast 0.9.0.** In `gateway` mode gwops sends each request as `http.request` and `http.response` events. Gatorcast 0.8.0 stores the PostgreSQL lines but drops those as noise, so Kubernetes and web-app requests from the same Gateway are not stored. 0.9.0, not yet released, reads both (see [Upgrading to 0.9.0](Upgrading#upgrading-to-090-http-audit-events-not-yet-released)). A `POSTGRESQL` connection that delivers no `pg.*` line, chunk or request within `SESSION_MAX_IDLE_SECONDS` expires hidden (`empty`) and never shows as a failed connection.
 
 ## Storage and secrecy
 

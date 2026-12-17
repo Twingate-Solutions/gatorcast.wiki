@@ -74,9 +74,9 @@ Newer Gateway builds write their audit and session-recording lines with a `categ
 **Order.** Gatorcast 0.7.0 still accepts every line 0.6.0 accepted, so upgrade it first:
 
 1. Pull and start Gatorcast 0.7.0 (`docker compose pull && docker compose up -d`).
-2. Then move the Gateways. If you ship through gwops, the gwops filter must also be changed to keep category-keyed lines before a newer Gateway sits behind it (see below).
+2. Then move the Gateways. If you ship through gwops, it must send category-keyed lines before a newer Gateway sits behind it: a gwops with the seed-only `recording.wire_format` setting does (see below). Older gwops builds filter by `logger` and drop them.
 
-**gwops dependency.** gwops's filter keeps lines by their `logger` key. A category-keyed line has no `logger`, so an unchanged gwops drops every category-keyed recording and request audit and forwards only `Authenticated connection` lines. Gatorcast then shows every SSH and Kubernetes connection as a failed connection. This is a gwops change, not a Gatorcast one; details are in [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object). Shippers that forward the whole Gateway stream (the recipes in this wiki) need no change.
+**gwops dependency.** An older gwops filter keeps lines by their `logger` key. A category-keyed line has no `logger`, so such a gwops drops every category-keyed recording and request audit and forwards only `Authenticated connection` lines. Gatorcast then shows every SSH and Kubernetes connection as a failed connection. This is a gwops matter, not a Gatorcast one. A current gwops decides it with `recording.wire_format`: `legacy` (the default) rewrites category-keyed lines into logger-keyed ones, and `gateway` sends them as written. Details are in [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object). Shippers that forward the whole Gateway stream (the recipes in this wiki) need no change.
 
 What to expect afterwards:
 
@@ -97,7 +97,7 @@ Gatorcast 0.8.0 ingests the ten category-keyed `pg.*` audit events (`pg.connect`
 What to expect afterwards:
 
 - **Database text is stored raw and shown in the UI.** SQL, bind parameters, function arguments, statement and portal names, role and database are stored unmasked in the plaintext SQLite database and shown to every authenticated UI user. They can contain passwords and personal data. Encryption at rest does not cover them. Before you send PostgreSQL audit lines to Gatorcast, check who can reach the UI and the `/data` volume, and set `RETENTION_DAYS`. See [Security Model](Security-Model).
-- **A shipper must forward the lines.** A shipper or gwops filter that selects lines by `logger`, or only the recording and request audit shapes, does not forward `pg.*` lines, so nothing is stored for them. gwops must forward category-keyed lines (see [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object)). Shippers that forward the whole Gateway stream need no change.
+- **A shipper must forward the lines.** A shipper or gwops filter that selects lines by `logger`, or only the recording and request audit shapes, does not forward `pg.*` lines, so nothing is stored for them. gwops forwards them only with `recording.wire_format: gateway` and `recording.ship_postgres: true` (see [Ingestion §1.4](Ingestion-Gateway-Logs#14-gwops-filtering-and-the-gwops-object)). In that setup the same Gateway's HTTP audit arrives as `http.*` events, which 0.8.0 does not read: upgrade to 0.9.0, or use `legacy` mode for HTTP audit. Shippers that forward the whole Gateway stream need no change.
 - **A new search kind, pages and badges.** `type=db` ("Database sessions") is part of `type=any`; systems with database sessions show a **PostgreSQL** badge and an `N db ›` link; the dashboard has a **Database sessions** tile. See [UI Tour](UI-Tour), [Search](Search#database-sessions-in-search) and [Dashboard and Systems](Dashboard-and-Systems).
 - **The CSV has 26 columns.** The first 22 are unchanged. A script that reads the export by position keeps working; one that reads by header sees four new columns on the right (`db_database`, `db_role`, `db_connect_error`, `db_error_count`), empty for every kind but `db`. No SQL or parameter is ever written to the CSV.
 - **A 0.7.0 search cursor returns `400`.** A `cursor` from a `type=any` search made before the upgrade does not know the `db` kind. Re-run the search.
@@ -106,3 +106,30 @@ What to expect afterwards:
 - **`aiosqlite` is held at INFO or above,** even with `LOG_LEVEL=debug`, so debug logging cannot print bound SQL parameters.
 - **`pg.*` lines count as `DbEvent` in `accepted_by_kind`.** A malformed one (bad resource, missing `postgresql` object, SQL over 65,536 characters) counts `rejected`. An unknown `pg.*` event is still `noise_by_category.audit`. A `POSTGRESQL` connection that delivers no `pg.*` line still expires hidden (`empty`).
 - **Retention purges the new rows** on the same `RETENTION_DAYS` cutoff, by the time Gatorcast stored them, and logs `retention.db_rows_kept_forever` at startup when `RETENTION_DAYS` is `0` and database rows exist. See [Retention](Retention).
+
+## Upgrading to 0.9.0 (HTTP audit events, not yet released)
+
+> **Not yet released.** 0.9.0 is built and tested, and held until it is checked against the next Gateway release. No Gateway release writes the `http.*` lines yet, and their shapes come from the Gateway's source, not from captured output. Until the release exists, this section describes what it will do.
+
+There is no manual step, no schema change and no new setting. **Back up the `/data` volume first**, as for any upgrade. There is no down-migration: to roll back, restore your backup.
+
+Gatorcast 0.9.0 reads the newest Gateway builds' `http.request`, `http.response` and `http.disconnect` events and the nested `resource` object on `Authenticated connection`. See [HTTP audit events](Ingestion-Gateway-Logs#http-audit-events-newest-gateway-builds). Gateway 2.0.0 and 2.1.0 are unaffected.
+
+**Which gwops setting needs which Gatorcast.** Upgrade Gatorcast first.
+
+| gwops `recording.wire_format` | Gatorcast needed |
+| --- | --- |
+| `legacy` (default) | Any version. gwops joins each request's `http.*` events into one logger-keyed line, so nothing changes. |
+| `gateway`, with a Gateway that writes `http.*` events | 0.9.0 |
+| `gateway` with `recording.ship_postgres: true` | 0.8.0 stores the PostgreSQL lines only. PostgreSQL **and** HTTP audit from the same Gateway need 0.9.0. |
+
+What to expect afterwards:
+
+- **One request counts as two accepted lines.** The `/ingest` counts gain `HttpRequestHead` and `HttpDisconnect` in `accepted_by_kind`; an `http.response` counts as `ApiRequest`. A dashboard or alert that assumes one accepted line per request needs updating. See [The `/ingest` response](Ingestion-Overview#the-ingest-response).
+- **A new log line, `assembler.http_counters`,** appears with the idle sweep when any count is non-zero: `evicted`, `expired`, `oversize`, `unjoined`, `disconnect_unmatched`. Counts only.
+- **Request headers wait in memory for the response.** Up to 16,384 requests, 16 MiB and 24 hours; the oldest goes first. A request in flight across a Gatorcast restart is stored without its user agent and kubectl command and session.
+- **A request that fails after an upgrade is marked failed.** `kubectl exec` whose Gateway handler fails after the `101` response is stored as failed and keeps its `101` status.
+- **A connection takes its user from the first line that names one.** The newest Gateways' `Authenticated connection` line names no user, so searching by user id used to miss that user's recordings. This also helps gwops `legacy` mode.
+- **Security fix on these Gateways.** A request or recording is filed by the resource its own line names, so reusing a `conn_id` can no longer make Kubernetes requests skip detection. Older Gateways' request lines name no resource, so this does not apply to them. See [Security Model](Security-Model).
+- **Removed: category-keyed `API request completed` and `API request failed`.** Only unreleased Gateway builds wrote them. They are now `noise_by_category.audit`. The logger-keyed lines of those names are unchanged.
+- **Known limitation, all versions.** A client that sends an `X-Connection-Id` with characters outside letters, digits, `_`, `.` and `-`, or longer than 128, has every line of that connection rejected, so nothing is stored or scanned for it. Watch `dropped_by_reason.rejected`. See [Troubleshooting](Troubleshooting#nothing-is-stored-for-one-connection-and-rejected-counts-it).

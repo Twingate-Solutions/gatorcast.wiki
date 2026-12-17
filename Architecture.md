@@ -32,8 +32,9 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
 │    • audit logger, no asciicast, "API request completed"/"failed"                        │
 │      (gateway.audit or audit) → API request (allowlisted metadata; kubectl or web        │
 │      URL form per connection)                                                            │
-│    • category "audit", version "1", no asciicast, event "API request completed"/         │
-│      "failed" → the same API request                                                     │
+│    • category "audit", version "1", no asciicast: http.response → API request            │
+│      (type/system from the line's own resource); http.request → HttpRequestHead          │
+│      (3 allowlisted headers, held in memory); http.disconnect → HttpDisconnect           │
 │    • start logger "Authenticated connection" (gateway or system) → pending connection +  │
 │        target, resource_type, and the optional gwops TLS object on WEB_APP lines         │
 │    • (close event if present) → finalize signal                                          │
@@ -48,7 +49,8 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
 │        write PLAINTEXT .cast to disk + scan live (durable per append)                    │
 │    • seal (sidecar + final scan, encrypt if enabled → complete): on                      │
 │        "session finished"/asciicast_final/close (terminal) OR idle backstop (reopenable) │
-│    • API request → dedup by request_id → kubectl row + findings, or web row (no rules)   │
+│    • API request → dedup by request_id → kubectl row + findings, or web row (no rules);  │
+│        http.request headers held until the response (join on http.id)                    │
 │        ▼                                                                                 │
 │  Storage (store/)                                                                        │
 │    • SQLite (WAL) /data/gatorcast.db: sessions, findings, connections,                   │
@@ -103,11 +105,13 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
    | Recording logger (`gateway.audit` or `session_recording`) with a string `asciicast` and an integer `asciicast_sequence_num` | `RecordingChunk` (`is_final` when `message == "session finished"`; carries `request_id` on k8s exec/attach lines; on 2.0.0 SSH lines carries `ssh.channel.id`, a UUID string) |
    | No `logger`; `category` `session_recording`, `version` `"1"`, a string `asciicast` and an integer `asciicast_sequence_num` | The same `RecordingChunk`, with `is_final` when `asciicast_final` is JSON `true` (`message` is never read) |
    | Audit logger (`gateway.audit` or `audit`), no `asciicast`, `message` of `API request completed` or `API request failed` | `ApiRequest` (allowlisted fields only; carries both the Kubernetes and the web URL form) |
-   | No `logger`; `category` `audit`, `version` `"1"`, no `asciicast`, `event` of `API request completed` or `API request failed` | The same `ApiRequest`; the line's `device`, `resource` and `proto` are not read |
-   | Start logger (`gateway` or `system`), `Authenticated connection` | `SessionStart` (user, target `resource_address`, normalized `resource_type`, and for `WEB_APP` the validated `gwops` object) |
+   | No `logger`; `category` `audit`, `version` `"1"`, no `asciicast`, `event` `http.response` (Gatorcast 0.9.0) | The same `ApiRequest`, built from the `http` object (`id`, `method`, `path`, `query`, `duration_ms`, `status_code`) and the line's own `resource.type` and `resource.address`; `error` of `internal_error` makes it `failed`. Response headers and trailers are never read |
+   | The same, `event` `http.request` | `HttpRequestHead`: `conn_id`, `http.id`, the time, the user and the three allowlisted headers (`User-Agent`, `Kubectl-Command`, `Kubectl-Session`), which are hidden from `repr` |
+   | The same, `event` `http.disconnect` | `HttpDisconnect`: `conn_id` and `http.id` only |
+   | Start logger (`gateway` or `system`), `Authenticated connection` | `SessionStart` (user if the line has one, target address and normalized `resource_type` from the nested `resource` object when there is one, otherwise from `resource_address` and `resource_type` (0.9.0), and for `WEB_APP` the validated `gwops` object) |
    | Start logger (`gateway` or `system`), `Connection closed` or `Closed connection` | `SessionEnd` (the stock Gateway logs none) |
    | No `logger`; `category` `audit`, `version` `"1"`, no `asciicast`, `event` one of the ten PostgreSQL events (`pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`) | `DbEvent` (counted as `DbEvent` in `accepted_by_kind`), stored in `db_sessions` and `db_statements`. A malformed line (bad `conn_id` or time, a missing or wrong `resource`, a missing `postgresql` object, SQL over 65,536 characters, and similar) is `rejected`. No UI, search kind or CSV reads these rows yet. |
-   | Anything else, including 2.0.0 and category-keyed SSH audit events, category-keyed `pg.*` events not in that list, logger-keyed `pg_*` lines and Gateway service lines | Dropped (`noise`) |
+   | Anything else, including 2.0.0 and category-keyed SSH audit events, the retired category-keyed `API request completed` and `API request failed`, category-keyed `pg.*` events not in that list, logger-keyed `pg_*` lines and Gateway service lines | Dropped (`noise`) |
 
    The preview names (`gateway.audit`, `gateway`) and the Gateway 2.0.0 names (`session_recording`, `audit`, `system`) are both accepted, so a fleet that mixes Gateway versions needs no configuration. A Gatorcast older than 0.6.0 knows only the preview names and drops every 2.0.0 line while still returning success; upgrade Gatorcast before the Gateway.
 
@@ -115,7 +119,7 @@ see [Installation](Installation) and [Configuration](Configuration); for forward
 
    `conn_id` names the `.cast` file, so it must `fullmatch` `[A-Za-z0-9_.-]{1,128}`; anything else is dropped here and counted as `rejected`. It is client-supplied: the Gateway takes it from the client's `X-Connection-Id` header without validating it, so Gatorcast does not assume it is unique across connections. Lone surrogate code points in any free-text string are replaced with U+FFFD, since SQLite and the `.cast` files cannot encode them.
 4. **Queue.** Events go onto one in-memory, unbounded `asyncio.Queue`; one consumer task hands each to the assembler. An exception in the consumer is logged by type only and never stops it. Events still queued when the process dies are lost.
-5. **Assemble** (`pipeline/assembler.py`). The assembler demuxes by `conn_id` under one lock, so every state transition is serialized with chunk handling. See the lifecycle below.
+5. **Assemble** (`pipeline/assembler.py`). The assembler demuxes by `conn_id` under one lock, so every state transition is serialized with chunk handling. See the lifecycle below. For the newest Gateway builds' `http.*` events, the assembler holds each `HttpRequestHead` in a bounded in-memory buffer (`pipeline/httpjoin.py`, no I/O: 16,384 requests, 16 MiB, 24 hours, oldest first) keyed by `http.id`. When the response arrives it copies the held headers and request time onto the `ApiRequest`, stores it with the existing `INSERT OR IGNORE` on `request_id`, and drops the held entry after the insert commits. A request that is already stored gets its headers filled in if it has none and is not held. An `HttpDisconnect` marks the stored request `failed` and keeps its status, or is counted and ignored when none is stored. The idle sweep expires old entries and logs `assembler.http_counters` (`evicted`, `expired`, `oversize`, `unjoined`, `disconnect_unmatched`) when any is non-zero.
 6. **Store.** Metadata goes to SQLite through `SessionRepository`, `ActivityStore`, `DbStore` (PostgreSQL) and `SearchStore`; the UI reads it back through those and the `store/timeline.py` query engine. Recording bytes go to the volume through `CastStore`. Recording content is never written to SQLite or to application logs.
 
 ## Session lifecycle: provisional → complete (file-first)
@@ -159,7 +163,7 @@ Two tables track a connection. `connections.state` is the hidden lifecycle. `ses
 | `complete` | complete | Sealed. The `.cast` is encrypted when encryption is enabled. |
 | `error` | error | Either a connection that never delivered a chunk or audit (backstop), or a sealed document with no valid asciicast v2 header (the raw `.cast` is kept for inspection). |
 
-A chunk that arrives before its start line creates a minimal `recording` connection, and a start line arriving later never leaves it `pending`. A request that arrives before its start line creates a minimal `api` connection with no identity and no type; see [Web-app flow](Architecture#web-app-flow) for how such requests are stored. The expiry of pending connections uses SQLite wall-clock time (`last_seen_at`), so it holds across restarts. The silence timer for in-progress recordings uses a monotonic clock in memory.
+A chunk that arrives before its start line creates a minimal `recording` connection, and a start line arriving later never leaves it `pending`. An `http.request` line counts as an audit line for this: it moves `pending` or `empty` to `api` and removes a start-only `error` row, so a long watch whose response has not arrived is not expired. A connection with no stored user takes it, once, from the first recording, `http.*`, API or `pg.*` line that has one. A request that arrives before its start line creates a minimal `api` connection with no identity and no type; see [Web-app flow](Architecture#web-app-flow) for how such requests are stored. The expiry of pending connections uses SQLite wall-clock time (`last_seen_at`), so it holds across restarts. The silence timer for in-progress recordings uses a monotonic clock in memory.
 
 ### Sealed sessions and late chunks
 
@@ -194,7 +198,7 @@ After each reassembly the session row is refreshed from the document: dimensions
 
 ## Web-app flow
 
-A web app is a `WEB_APP` resource that the Gateway proxies at Layer 7. Its connection produces an `Authenticated connection` line and then one `API request completed` line per HTTP request, on the same `conn_id`. There are no recording chunks and no bodies. The request line has no resource fields, so everything depends on the join to the start line.
+A web app is a `WEB_APP` resource that the Gateway proxies at Layer 7. Its connection produces an `Authenticated connection` line and then one `API request completed` line per HTTP request, on the same `conn_id`. There are no recording chunks and no bodies. The request line has no resource fields, so everything depends on the join to the start line. (The newest Gateway builds write `http.request` and `http.response` events instead, and an `http.response` names its own resource; see step 2. Gatorcast 0.9.0, not yet released, reads them.)
 
 ```text
 Authenticated connection (resource_type WEB_APP, optional gwops object)
@@ -209,7 +213,7 @@ state api  ──►  api_requests rows, api_kind 'web'    state empty (hidden; 
 ```
 
 1. **Classify.** The start line yields a `SessionStart` with the normalized `resource_type` (upper-cased and validated; a present but unusable value becomes the internal `invalid` marker, which is routed as a non-Kubernetes type) and, for `WEB_APP` only, a `gwops` model validated key by key. A bad `gwops` object never changes the rest of the event; the connection is stored with TLS unknown and one warning carrying a reason code and the `conn_id`. Each request line yields an `ApiRequest` that carries both URL forms, the Kubernetes form and the web form, computed in `classify` so the raw URL never leaves it.
-2. **Choose the policy by connection.** The assembler reads the connection row first, then stores the request by the first matching row:
+2. **Choose the policy by connection, or by the line's own resource.** The assembler reads the connection row first. If the request is an `http.response` (0.9.0) whose `resource` names both a usable type and an address, that line decides: `KUBERNETES` is stored as `kubectl` with rules, any other type as `web` with no rules, under the line's address. Configured TLS is copied from the connection only when its type and address both equal the line's, otherwise it is unknown. `conn_id` is client-supplied, so a connection row cannot be trusted to say what a request was for. Every other request follows the connection, by the first matching row:
 
    | Connection row when the request is processed | Stored as | URL | Headers kept | Kubernetes rules |
    | --- | --- | --- | --- | --- |
