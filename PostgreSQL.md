@@ -27,7 +27,7 @@ A line is a PostgreSQL audit line when all of these hold:
 
 - It is **category-keyed**: no `logger` key, `category` is `audit`, `version` is `"1"`, and there is no `asciicast`.
 - `event` is one of the ten above.
-- `conn_id` is a safe token (letters, digits, `_`, `.`, `-`, at most 128 characters). It is client-supplied.
+- `conn_id` is a string. It is client-supplied. One that is not a safe token (letters, digits, `_`, `.`, `-`, at most 128 characters) is stored under a derived `unsafe-` id instead of being rejected.
 - `resource` has `type` `POSTGRESQL`, an `id` and a non-empty `address`.
 - `postgresql` is an object with a `process_id` (a uint32). A failed `pg.connect` has no `postgresql` object.
 - SQL, names, parameters and arguments are within the Gateway's caps (65,536 characters each; 65,536 characters of parameter values combined).

@@ -97,11 +97,15 @@ What Gatorcast does with each line, as decided by `classify`:
 | PostgreSQL audit line | Category-keyed: no `logger`, `category` is `audit`, `version` is `"1"`, no `asciicast`, `event` is one of `pg.connect`, `pg.disconnect`, `pg.cancel`, `pg.query`, `pg.parse`, `pg.bind`, `pg.execute`, `pg.function_call`, `pg.result`, `pg.ready`, with a `resource` of type `POSTGRESQL` and (except a failed `pg.connect`) a `postgresql` object. | Counted `DbEvent` in `accepted_by_kind` and stored in the `db_sessions` and `db_statements` tables. See **PostgreSQL storage and handling** in the notes below and the [PostgreSQL](PostgreSQL) page. A line that matches but is malformed (bad `resource`, missing `postgresql` object, SQL over 65,536 characters, and similar) is counted `rejected`. |
 | Anything else | A category-keyed line that is not one of the kinds above (SSH audit events and errors, a `pg.*` event not listed, the category-keyed `API request completed` and `API request failed` that only unreleased Gateway builds wrote, any other `category`), and every logger-keyed `pg_*` line | Dropped as noise. |
 
-Every recognized line must also carry a `conn_id` made only of letters, digits, `_`, `.` and `-`
-(at most 128 characters), because it names the `.cast` file. A line with any other
-`conn_id` is dropped. The Gateway does not issue the `conn_id`: it takes it verbatim from
-the client's `X-Connection-Id` header and does not validate it, so Gatorcast validates it and
-cannot assume it is unique across connections.
+Every recognized line must also carry a string `conn_id`; a line with none, or a non-string
+one, is counted `rejected`. The `conn_id` names the `.cast` file, so Gatorcast uses it as sent only
+when it is made of letters, digits, `_`, `.` and `-` (at most 128 characters). Any other string is
+replaced, on every line of that connection, by a derived id: `unsafe-` plus 32 hex characters
+(a hash of the raw value), so the connection is stored and scanned like any other. The raw value is
+never stored or logged. The Gateway does not issue the `conn_id`: it takes it verbatim from the
+client's `X-Connection-Id` header and does not validate it, so Gatorcast cannot assume it is
+unique across connections, and connections that send the same unusual value share one derived id.
+See [Troubleshooting](Troubleshooting#connection-ids-beginning-with-unsafe).
 
 Under systemd, the Gateway logs to journald under the identifier `gateway`
 (`SYSLOG_IDENTIFIER=gateway`). Confirm on any host with:
@@ -174,8 +178,9 @@ How Gatorcast treats them:
   request it is counted (`disconnect_unmatched`) and ignored.
 - **Counts.** A request is counted twice: `HttpRequestHead` for the request and `ApiRequest` for the
   response (`HttpDisconnect` for a disconnect). Each of the three needs a valid `conn_id` and
-  `http.id`. A request or response also needs a valid timestamp and method and a `path` that starts
-  with `/`. A line that fails a check is counted `rejected`.
+  `http.id`. A request or response also needs a valid timestamp and a string method and `path`. A method
+  that is not a plain token is stored as `INVALID`, and a path without a leading `/` gets one. A line
+  that fails a check is counted `rejected`.
 - **Counters.** The idle sweep logs `assembler.http_counters` when any is non-zero: `evicted`,
   `expired`, `oversize` (held requests), `unjoined` and `disconnect_unmatched`. Counts only; no
   header value is ever logged.
@@ -310,8 +315,8 @@ never line content:
     with no JSON inside).
   - `noise`: valid JSON that is not a kind of line Gatorcast keeps (service lines, SSH audit
     events). A line whose `logger` or `message` is not a string is also `noise`.
-  - `rejected`: a recognised recording, audit or start line that was malformed (a bad
-    `conn_id` or sequence number, or a category-keyed line whose `version` is not `"1"`). A
+  - `rejected`: a recognised recording, audit or start line that was malformed (a missing
+    `conn_id` or a bad sequence number, or a category-keyed line whose `version` is not `"1"`). A
     likely lost recording or request.
   - `classify_error`: an internal error classifying that one line. The batch is unaffected.
   - `normalize_error`: an internal error reading that one line. The batch is unaffected.

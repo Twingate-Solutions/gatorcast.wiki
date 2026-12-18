@@ -60,9 +60,15 @@ PostgreSQL connections (`resource_type` `POSTGRESQL`) are different. Their `pg.*
 4. **Rows with no user agent, kubectl command or kubectl session.** The request headers arrive on `http.request` and are held in memory until the response. A row has none when the request was in flight during a Gatorcast restart, when the held entry was evicted or expired (16,384 requests, 16 MiB, 24 hours), or when the response arrived with no request line. Look for `assembler.http_counters` in the logs (`evicted`, `expired`, `oversize`, `unjoined`, `disconnect_unmatched`). A kubectl request with no session id is grouped by connection instead.
 5. **A request shows as failed with status 101.** Expected for `kubectl exec` when the Gateway's handler fails after the upgrade. The request keeps its `101` status and is marked failed.
 
-## Nothing is stored for one connection, and `rejected` counts it
+## Connection ids beginning with unsafe
 
-On every Gatorcast version, a client that sends an `X-Connection-Id` with a character outside letters, digits, `_`, `.` and `-`, or longer than 128 characters, has every line of that connection rejected: recordings, requests and the start line. The Gateway takes the id from the client as sent. Nothing is stored or scanned for that connection, and `dropped_by_reason.rejected` rises in the `/ingest` response. The reason is logged at debug level only (`classify.drop`). The fix is on the client. There is no Gatorcast setting for it.
+Since 0.9.0, a client that sends an `X-Connection-Id` with a character outside letters, digits, `_`, `.` and `-`, or longer than 128 characters, is stored under a derived id: `unsafe-` followed by 32 hex characters (a hash of the raw value). The Gateway takes the id from the client as sent. Every line of that connection carries the same derived id, so its start line, requests, recordings and PostgreSQL lines land together and are stored, scanned and subject to detection as usual. You see the `unsafe-` id in the UI, in search results and in CSV column 1. The raw value is never stored or logged, so it cannot be recovered from Gatorcast. Find the client from its user and system, or ask who sets the header.
+
+- Connections that send the same unusual value, an empty `X-Connection-Id` included, share one derived id and appear as one connection, as any reused connection id does.
+- An HTTP method that is not a plain token is stored as `INVALID`. A request path without a leading `/` gets one and is filtered and masked as usual.
+- A missing or non-string `conn_id`, method or path is still counted `rejected`. The Gateway never writes those.
+
+Before 0.9.0 (every version, every Gateway), such a connection had every line rejected and nothing was stored or scanned. If you upgraded from an earlier version, `dropped_by_reason.rejected` may fall.
 
 ## Recordings missing after a Gateway upgrade
 
@@ -70,7 +76,7 @@ If SSH or Kubernetes recordings, or requests, stopped appearing after you upgrad
 
 1. **Check the Gatorcast version.** Anything older than 0.6.0 drops every 2.0.0 line and still returns success. Upgrade Gatorcast first (see [Upgrading to 0.6.0](Upgrading#upgrading-to-060-gateway-200)). Lines sent in the meantime were not kept. Resend them from the shipper's own buffer if it still holds them.
 2. **Read the intake counts.** Look at `noise_by_logger` and `noise_by_category` in the `/ingest` response (the curl test in [Ingestion §8](Ingestion-Manual-Test#8-quick-manual-test-curl) shows it), or in the `ingest.http` log lines (`docker compose logs gatorcast | grep ingest.http`). For syslog, read the `ingest.syslog` lines.
-   - `rejected` above `0`: the Gateway sent a recognised recording, audit or start line that Gatorcast could not parse (a bad `conn_id` or sequence number, for example). Those recordings or requests are likely lost. The reason is logged only at debug level (`classify.drop`), so set `LOG_LEVEL=debug` and resend a sample to see it.
+   - `rejected` above `0`: the Gateway sent a recognised recording, audit or start line that Gatorcast could not parse (a missing `conn_id` or a bad sequence number, for example). Those recordings or requests are likely lost. The reason is logged only at debug level (`classify.drop`), so set `LOG_LEVEL=debug` and resend a sample to see it.
    - `accepted` is `0` and `noise` is high under `session_recording`, `audit` or `system`: Gatorcast sees the lines but they are not a kind it keeps. Confirm the lines carry the fields in [Supported Gateway versions](Ingestion-Overview#supported-gateway-versions).
    - High `noise` under `other` or `missing`: the Gateway is using a logger name Gatorcast does not know, which usually means another log-format change. The count tells you the lines are arriving. It does not name the logger.
    - `not_json` is high: the shipper is splitting or wrapping lines. See [Big or "chatty" sessions](Troubleshooting#big-or-chatty-sessions-not-recording-btop-top-watch-verbose-output).
